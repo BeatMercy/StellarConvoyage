@@ -235,6 +235,7 @@ node_modules/
 frontend/dist/
 frontend/.tmp/
 frontend/_tmp/
+frontend/_k/
 .vite/
 *.local
 
