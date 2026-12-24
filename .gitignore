@@ -222,7 +222,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# --- ValueMeasureSys 追加规则（已去除与上方完全重复的条目）---
+# --- StellarConvoyage 追加规则（已去除与上方完全重复的条目）---
 # Python
 *.py[cod]
 .venv/
@@ -234,6 +234,7 @@ backend/data/*.log
 node_modules/
 frontend/dist/
 frontend/.tmp/
+frontend/_tmp/
 .vite/
 *.local
 
