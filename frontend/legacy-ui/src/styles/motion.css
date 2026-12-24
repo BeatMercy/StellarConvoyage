@@ -1,0 +1,259 @@
+/* ============================================================ */
+/* Material 动效层                                              */
+/* 状态层 / 涟漪 / 圆形遮罩揭示 / 强调曲线                        */
+/* ============================================================ */
+
+/* ============================================================ */
+/* 1. 状态层（Material 3 state layer）                          */
+/* ============================================================ */
+.btn,
+.nav-item,
+.chip,
+.badge,
+.segmented button,
+.tk-group-chip,
+.tk-input,
+.tk-select {
+  position: relative;
+  isolation: isolate;
+}
+.btn::after,
+.nav-item::after,
+.chip::after,
+.segmented button::after,
+.tk-group-chip::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--transition-fast);
+}
+.btn:hover::after,
+.nav-item:hover::after,
+.chip:hover::after,
+.segmented button:hover::after,
+.tk-group-chip:hover::after {
+  opacity: 0.1;
+}
+.btn:focus-visible::after,
+.nav-item:focus-visible::after,
+.chip:focus-visible::after {
+  opacity: 0.14;
+}
+.btn:active::after,
+.nav-item:active::after {
+  opacity: 0.12;
+}
+.btn:focus-visible,
+.nav-item:focus-visible,
+.chip:focus-visible {
+  outline: 2px solid var(--rose);
+  outline-offset: 2px;
+}
+
+/* ============================================================ */
+/* 2. 涟漪：圆形遮罩由触点向外扩散                              */
+/* ============================================================ */
+.ripple-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.ripple-dot {
+  position: absolute;
+  width: var(--ripple-size, 120px);
+  height: var(--ripple-size, 120px);
+  left: var(--ripple-x, 50%);
+  top: var(--ripple-y, 50%);
+  margin-left: calc(var(--ripple-size, 120px) / -2);
+  margin-top: calc(var(--ripple-size, 120px) / -2);
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.26;
+  pointer-events: none;
+  clip-path: circle(0% at 50% 50%);
+  animation: ripple-mask 600ms var(--md-emphasized) forwards;
+}
+@keyframes ripple-mask {
+  0% {
+    clip-path: circle(0% at 50% 50%);
+    opacity: 0.3;
+  }
+  70% {
+    opacity: 0.15;
+  }
+  100% {
+    clip-path: circle(50% at 50% 50%);
+    opacity: 0;
+  }
+}
+
+/* ============================================================ */
+/* 3. 圆形遮罩揭示（clip-path circle）                          */
+/* ============================================================ */
+/* 圆心必须落在元素自身范围内，半径也必须足够大到覆盖整个元素，
+   否则遮罩停下时会切掉标题文字。原点用 clamp() 收进 0%–100%。 */
+@keyframes circle-reveal {
+  from {
+    clip-path: circle(0% at clamp(0%, var(--rx, 50%), 100%) clamp(0%, var(--ry, 50%), 100%));
+  }
+  to {
+    clip-path: circle(200% at clamp(0%, var(--rx, 50%), 100%) clamp(0%, var(--ry, 50%), 100%));
+  }
+}
+.reveal-mask {
+  animation: circle-reveal 640ms var(--md-emphasized) both;
+}
+
+/* 侧栏选中指示条 */
+@keyframes nav-indicator {
+  from {
+    transform: translateY(-50%) scaleY(0.15);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(-50%) scaleY(1);
+    opacity: 1;
+  }
+}
+
+/* ============================================================ */
+/* 4. 抬升入场（Material emphasized easing + 交错延迟）         */
+/* ============================================================ */
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes fade-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.rise {
+  animation: rise-in 520ms var(--md-emphasized) both;
+}
+.rise-sm {
+  animation: fade-rise 420ms var(--md-emphasized) both;
+}
+/* 视图根节点的入场动画。与路由过渡使用完全相同的 animation 计算值，
+   这样两者落在同一元素上时不会互相打断 —— 切换结束时动画不会重跑，
+   也就不会出现「淡入两次」的顿挫感。 */
+.fade-in {
+  animation: page-fade-in 300ms var(--md-emphasized) backwards;
+}
+/* 路由切换：Material 3 fade through。
+   只动画 opacity / transform —— 两者都在合成层完成，不会触发重排与重绘。
+   页面里有多张 ECharts canvas，若用 clip-path 做圆形遮罩，每帧都要重绘整棵
+   子树，正是切换时卡顿的来源，所以圆形遮罩只保留在轻量元素上。 */
+.app-content .page-enter-active {
+  animation: page-fade-in 300ms var(--md-emphasized) backwards;
+  will-change: opacity, transform;
+  z-index: 2;
+}
+.app-content .page-leave-active {
+  animation: page-fade-out 160ms var(--md-accel) backwards;
+  will-change: opacity;
+  /* 离场页脱离文档流，与入场页重叠淡入淡出，中间不会出现空白的背景闪烁。 */
+  position: absolute;
+  inset: 0 0 auto 0;
+  z-index: 1;
+}
+@keyframes page-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes page-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+.stagger > * {
+  animation: rise-in 520ms var(--md-emphasized) both;
+}
+.stagger > *:nth-child(1) { animation-delay: 30ms; }
+.stagger > *:nth-child(2) { animation-delay: 80ms; }
+.stagger > *:nth-child(3) { animation-delay: 130ms; }
+.stagger > *:nth-child(4) { animation-delay: 180ms; }
+.stagger > *:nth-child(5) { animation-delay: 230ms; }
+.stagger > *:nth-child(6) { animation-delay: 280ms; }
+.stagger > *:nth-child(7) { animation-delay: 330ms; }
+.stagger > *:nth-child(8) { animation-delay: 380ms; }
+.stagger > *:nth-child(9) { animation-delay: 430ms; }
+.stagger > *:nth-child(10) { animation-delay: 480ms; }
+.stagger > *:nth-child(n + 11) { animation-delay: 530ms; }
+
+/* 面板依次以圆形遮罩揭开 */
+.stagger-mask > * {
+  animation: circle-reveal 480ms var(--md-emphasized) both;
+}
+.stagger-mask > *:nth-child(1) { animation-delay: 20ms; }
+.stagger-mask > *:nth-child(2) { animation-delay: 70ms; }
+.stagger-mask > *:nth-child(3) { animation-delay: 120ms; }
+.stagger-mask > *:nth-child(4) { animation-delay: 170ms; }
+.stagger-mask > *:nth-child(5) { animation-delay: 220ms; }
+.stagger-mask > *:nth-child(n + 6) { animation-delay: 270ms; }
+
+/* ============================================================ */
+/* 5. 呼吸光晕（直播点 / 水位标记）                              */
+/* ============================================================ */
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 currentColor;
+    opacity: 1;
+  }
+  70% {
+    box-shadow: 0 0 0 7px transparent;
+    opacity: 0.6;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    opacity: 1;
+  }
+}
+.live-dot {
+  animation: pulse-ring 2.4s var(--md-standard) infinite;
+}
+
+/* ============================================================ */
+/* 6. 无障碍：尊重系统减弱动效偏好                              */
+/* ============================================================ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .reveal-mask,
+  .stagger-mask > * {
+    clip-path: none !important;
+  }
+}

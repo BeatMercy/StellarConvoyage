@@ -1,0 +1,116 @@
+/* ============================================================ */
+/* 设计令牌 · Slate Deck (High Contrast)                          */
+/* 背景色 37353E / 44444E → 压深至 17171D / 24242C                */
+/* 前景色 715A5A / D3DAD9 → 提亮至 BA9494 / FAFDFC                */
+/* 目标：主文字对比度 +60%                                        */
+/* ============================================================ */
+:root {
+  /* ---------- 品牌基色 ---------- */
+  --fg: #fafdfc; /* 前景色 1 · 浅灰白（正文 / 高亮） */
+  --fg-soft: #ba9494; /* 前景色 2 · 玫瑰（描边 / 强调 / 分割线） */
+  --fg-spec: #715a5a; /* 原始指定值，仅作品牌基准保留 */
+  --base: #17171d; /* 背景色 1 · 页面底色 */
+  --raise: #24242c; /* 背景色 2 · 抬升表面 */
+
+  /* ---------- 背景层次（深 → 浅） ---------- */
+  --bg: #17171d;
+  --bg-soft: #191920;
+  --bg-deep: #101015;
+  --panel: #1e1e25;
+  --panel-2: #24242c;
+  --panel-3: #2b2b34;
+  --panel-4: #33333d;
+  --panel-glass: rgba(36, 36, 45, 0.68);
+  --panel-solid: #212128;
+
+  /* ---------- 描边 ---------- */
+  --border: rgba(186, 148, 148, 0.42);
+  --border-soft: rgba(186, 148, 148, 0.22);
+  --border-strong: rgba(186, 148, 148, 0.66);
+  --border-fg: rgba(250, 253, 252, 0.16);
+  --border-aqua: rgba(176, 226, 212, 0.42);
+
+  /* ---------- 文本 ---------- */
+  --text: #fafdfc;
+  --text-2: rgba(250, 253, 252, 0.94);
+  --muted: rgba(250, 253, 252, 0.84);
+  --dim: rgba(250, 253, 252, 0.72);
+  --text-3: rgba(250, 253, 252, 0.58);
+
+  /* ---------- 强调色 ---------- */
+  --rose: #d6b3b3;
+  --rose-soft: rgba(214, 179, 179, 0.2);
+  --teal: #b0e2d4;
+  --teal-soft: rgba(176, 226, 212, 0.2);
+  --blue: #bcd9ec;
+  --blue-soft: rgba(188, 217, 236, 0.2);
+  --violet: #d5c9e3;
+  --violet-soft: rgba(213, 201, 227, 0.2);
+  --amber: #eed49e;
+  --amber-soft: rgba(238, 212, 158, 0.2);
+  --red: #f5b7ae;
+  --red-soft: rgba(245, 183, 174, 0.2);
+  --green: #c8e3be;
+  --green-soft: rgba(200, 227, 190, 0.2);
+  --cyan: #b6e5e7;
+  --cyan-soft: rgba(182, 229, 231, 0.2);
+
+  /* ---------- 蜡烛图涨跌色（A 股惯例：红涨绿跌） ---------- */
+  --candle-up: #f6465d; /* 涨 · 红 */
+  --candle-down: #0ecb81; /* 跌 · 绿 */
+  --candle-up-soft: rgba(246, 70, 93, 0.2);
+  --candle-down-soft: rgba(14, 203, 129, 0.2);
+
+  /* ---------- 图表系列色 ---------- */
+  --series-1: #fafdfc;
+  --series-2: #c8e3be;
+  --series-3: #f5b7ae;
+  --series-4: #bcd9ec;
+  --series-5: #eed49e;
+  --series-6: #d5c9e3;
+  --series-7: #b6e5e7;
+  --series-8: #e6bfd4;
+
+  /* ---------- 水位色 ---------- */
+  --zone-1: #b6e5e7;
+  --zone-2: #c8e3be;
+  --zone-3: #eed49e;
+  --zone-4: #f5b7ae;
+
+  /* ---------- Material 状态层 ---------- */
+  --state-hover: rgba(250, 253, 252, 0.12);
+  --state-focus: rgba(250, 253, 252, 0.2);
+  --state-press: rgba(250, 253, 252, 0.14);
+  --state-rose: rgba(214, 179, 179, 0.18);
+
+  /* ---------- 尺寸 ---------- */
+  --radius-lg: 18px;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --sidebar-w: 236px;
+  --content-max: 1560px;
+
+  /* ---------- 字体 ---------- */
+  --sans: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Noto Sans SC', sans-serif;
+  --mono: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+
+  /* ---------- 网格纹理 ---------- */
+  --grid-line: rgba(250, 253, 252, 0.05);
+
+  /* ---------- 阴影与光晕 ---------- */
+  --shadow-panel: 0 26px 62px -40px rgba(0, 0, 0, 0.96), inset 0 1px 0 rgba(250, 253, 252, 0.06);
+  --shadow-raised: 0 18px 38px -22px rgba(0, 0, 0, 0.9);
+  --shadow-float: 0 22px 48px -24px rgba(0, 0, 0, 0.96);
+  --glow-rose: 0 14px 34px -18px rgba(214, 179, 179, 0.55);
+  --glow-fg: 0 14px 34px -18px rgba(250, 253, 252, 0.4);
+
+  /* ---------- 动效曲线（Material） ---------- */
+  --md-standard: cubic-bezier(0.2, 0, 0, 1);
+  --md-emphasized: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --md-decel: cubic-bezier(0, 0, 0, 1);
+  --md-accel: cubic-bezier(0.3, 0, 0.8, 0.15);
+  --md-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --transition: 200ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-fast: 130ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-emph: 420ms cubic-bezier(0.05, 0.7, 0.1, 1);
+}

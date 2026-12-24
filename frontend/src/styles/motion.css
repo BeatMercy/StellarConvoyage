@@ -1,0 +1,253 @@
+/* ============================================================
+   星融通 · 动效层（Material Design 3 motion）
+   核心交互动效（涟漪 / Tab 平移与视差 / 圆形揭示 / 主题切换）
+   由 src/directives/motion.js 用 Web Animations API 驱动；
+   这里只保留状态层、承载元素与少量辅助动画。
+   ============================================================ */
+
+/* ============================================================
+   1. 状态层（state layer）：悬停 8% / 聚焦 12% / 按压 12%
+   ============================================================ */
+.btn::after,
+.icon-btn::after,
+.segmented button::after,
+.ls-case-tab::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--transition-fast);
+}
+.btn:hover::after,
+.icon-btn:hover::after,
+.segmented button:hover::after,
+.ls-case-tab:hover::after {
+  opacity: 0.08;
+}
+.btn:focus-visible::after,
+.icon-btn:focus-visible::after,
+.segmented button:focus-visible::after,
+.ls-case-tab:focus-visible::after {
+  opacity: 0.12;
+}
+.btn:active::after,
+.icon-btn:active::after,
+.segmented button:active::after {
+  opacity: 0.12;
+}
+.btn:focus-visible,
+.icon-btn:focus-visible,
+.segmented button:focus-visible,
+.ls-case-tab:focus-visible,
+.preset:focus-visible,
+.metric-tab:focus-visible,
+.tk-group-chip:focus-visible,
+.quick-codes button:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+/* ============================================================
+   2. 涟漪承载元素（动画由脚本播放）
+   ============================================================ */
+.ripple-host {
+  position: relative;
+}
+.ripple-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.ripple-dot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--ripple-size, 100px);
+  height: var(--ripple-size, 100px);
+  margin: calc(var(--ripple-size, 100px) / -2) 0 0 calc(var(--ripple-size, 100px) / -2);
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+/* ============================================================
+   3. 分段 / Tab 指示块（滑移由脚本播放）
+   ============================================================ */
+.seg-indicator,
+.tab-indicator {
+  position: absolute;
+  z-index: 0;
+  left: 0;
+  width: 0;
+  pointer-events: none;
+}
+.seg-indicator {
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: var(--md-sys-color-secondary-container);
+}
+.tab-indicator {
+  bottom: 0;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: var(--md-sys-color-primary);
+}
+
+/* ============================================================
+   4. 辅助动画
+   ============================================================ */
+@keyframes circle-reveal {
+  from {
+    clip-path: circle(0 at var(--rx, 50%) var(--ry, 50%));
+  }
+  to {
+    clip-path: circle(var(--rr, 150%) at var(--rx, 50%) var(--ry, 50%));
+  }
+}
+@keyframes pill-grow {
+  from {
+    transform: scaleX(0.35);
+    opacity: 0.4;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 0.875rem, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes fade-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 0.5rem, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 currentColor;
+    opacity: 1;
+  }
+  70% {
+    box-shadow: 0 0 0 0.4rem transparent;
+    opacity: 0.6;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    opacity: 1;
+  }
+}
+.rise {
+  animation: rise-in 520ms var(--md-emphasized) both;
+}
+.rise-sm {
+  animation: fade-rise 420ms var(--md-emphasized) both;
+}
+.stagger > * {
+  animation: rise-in 520ms var(--md-emphasized) both;
+}
+.stagger > *:nth-child(1) { animation-delay: 30ms; }
+.stagger > *:nth-child(2) { animation-delay: 80ms; }
+.stagger > *:nth-child(3) { animation-delay: 130ms; }
+.stagger > *:nth-child(4) { animation-delay: 180ms; }
+.stagger > *:nth-child(5) { animation-delay: 230ms; }
+.stagger > *:nth-child(6) { animation-delay: 280ms; }
+.stagger > *:nth-child(7) { animation-delay: 330ms; }
+.stagger > *:nth-child(8) { animation-delay: 380ms; }
+.stagger > *:nth-child(9) { animation-delay: 430ms; }
+.stagger > *:nth-child(10) { animation-delay: 480ms; }
+.stagger > *:nth-child(n + 11) { animation-delay: 530ms; }
+/* 骨架屏依次以圆形遮罩揭开 */
+.stagger-mask > * {
+  animation: circle-reveal 480ms var(--md-emphasized) both;
+}
+.stagger-mask > *:nth-child(1) { animation-delay: 20ms; }
+.stagger-mask > *:nth-child(2) { animation-delay: 70ms; }
+.stagger-mask > *:nth-child(3) { animation-delay: 120ms; }
+.stagger-mask > *:nth-child(4) { animation-delay: 170ms; }
+.stagger-mask > *:nth-child(5) { animation-delay: 220ms; }
+.stagger-mask > *:nth-child(n + 6) { animation-delay: 270ms; }
+.live-dot {
+  animation: pulse-ring 2.4s var(--md-standard) infinite;
+}
+
+/* ============================================================
+   5. 主题切换（View Transitions）：新主题从触点以圆形揭示
+   ============================================================ */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+/* 收敛（切回日间）：旧快照压在新快照之上，随圆收缩回触点 */
+html.theme-converge::view-transition-old(root) {
+  z-index: 1;
+}
+.theme-wipe {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  background: var(--wipe-color, var(--md-sys-color-surface));
+}
+
+/* ============================================================
+   6. Toast（M3 snackbar）进出场
+   ============================================================ */
+.toast-enter-active,
+.toast-leave-active {
+  transition:
+    opacity 220ms var(--md-standard),
+    transform 260ms var(--md-emphasized);
+}
+.toast-enter-from,
+.toast-leave-to {
+  opacity: 0;
+  transform: translateY(0.5rem) scale(0.98);
+}
+.toast-move {
+  transition: transform 220ms var(--md-standard);
+}
+

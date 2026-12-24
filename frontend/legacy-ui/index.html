@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#060a11" />
+    <meta
+      name="description"
+      content="StellarConvoyage · 利率预期对市场公司估值水位映射跟踪系统：25bp 利率冲击、四大水位象限与戴维斯双击/双杀联动。"
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1320'/%3E%3Cpath d='M5 21c3.5 0 3.5-4 7-4s3.5 4 7 4 3.5-4 8-4' stroke='%234ee0d0' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3Cpath d='M5 14c3.5 0 3.5-3 7-3s3.5 3 7 3 3.5-3 8-3' stroke='%235b9cf8' stroke-width='1.6' fill='none' stroke-linecap='round' opacity='.55'/%3E%3C/svg%3E"
+    />
+    <title>StellarConvoyage · 利率估值水位</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #060a11;
+        color: #e8f0fb;
+      }
+      .boot {
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        gap: 16px;
+        font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+        color: #7b8fa9;
+        letter-spacing: 0.04em;
+      }
+      .boot-inner {
+        display: grid;
+        place-items: center;
+        gap: 18px;
+      }
+      .boot-mark {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        border: 1px solid #1a2a3f;
+        background: radial-gradient(circle at 30% 20%, rgba(78, 224, 208, 0.35), transparent 70%), #0b1320;
+        animation: boot-pulse 1.6s ease-in-out infinite;
+      }
+      .boot p {
+        margin: 0;
+        font-size: 13px;
+      }
+      @keyframes boot-pulse {
+        0%,
+        100% {
+          opacity: 0.5;
+          transform: scale(0.96);
+        }
+        50% {
+          opacity: 1;
+          transform: scale(1);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div class="boot">
+        <div class="boot-inner">
+          <div class="boot-mark"></div>
+          <p>正在接入利率水位…</p>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
