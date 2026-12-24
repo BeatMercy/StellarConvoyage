@@ -221,3 +221,37 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- ValueMeasureSys 追加规则（已去除与上方完全重复的条目）---
+# Python
+*.py[cod]
+.venv/
+backend/data/*.db
+backend/data/*.db-*
+backend/data/*.log
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.tmp/
+.vite/
+*.local
+
+# 本地数据 / 调试
+.pnpm-store/
+.npm-cache/
+.edge-profile/
+.edge-shots/
+.edge-shot-*/
+.edge-*/
+debug.log
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# 因子研究缓存（可重新抓取）
+backend/valuemeasure/research/cache/
+backend/valuemeasure/research/cache_market/
