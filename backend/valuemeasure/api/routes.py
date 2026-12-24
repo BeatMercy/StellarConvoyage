@@ -1,0 +1,745 @@
+"""REST API 路由定义。"""
+
+from __future__ import annotations
+
+import csv
+import io
+import time
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+from .. import config
+from ..config import (
+    APP_NAME,
+    APP_TITLE,
+    APP_VERSION,
+    DATA_MODE_LABELS,
+    MWI_NORMALIZERS,
+    MWI_WEIGHTS,
+    REFERENCE_MODEL,
+    SERIES_BY_ID,
+    SERIES_COLORS,
+    SHOCK_LADDER,
+    SOURCE_LABELS,
+)
+from ..data import stocks
+from ..data.status import coverage_summary, data_mode, series_status
+from ..data.sync import SyncService, latest_runs
+from ..db import Database
+from ..engine import valuation, watermark
+from ..engine.valuation import Assumptions
+from ..services import lessons, market, track
+from ..utils.common import now_iso, today_iso
+from ..utils.errors import ValidationError
+from ..web import Request, Response, Router
+
+AMV_SOURCES = {
+    "compass": {
+        "seriesId": "AMV",
+        "label": "指南针 / 日更",
+        "source": "compass_screenshot",
+        "description": "指南针 0AMV 截图 211 日 + 东财/腾讯全 A 每日同步 + 实际快照校正。",
+    },
+    "model": {
+        "seriesId": "AMV_MODEL",
+        "label": "全 A 重建",
+        "source": "eastmoney_all_a",
+        "description": "东财全 A 股活跃筹码池重建，2010-01-04 ~ 2026-11-16。",
+    },
+}
+
+
+@dataclass
+class AppContext:
+    db: Database
+    sync: SyncService
+    started_at: float
+    started_iso: str
+
+
+def _aligned_history(db: Database, series_ids: list[str], start: str) -> dict:
+    histories = {series_id: dict(db.history(series_id, start)) for series_id in series_ids}
+    dates: list[str] = sorted({day for history in histories.values() for day in history})
+    series_payloads = []
+    for series_id in series_ids:
+        definition = SERIES_BY_ID[series_id]
+        carry: float | None = None
+        values: list[float | None] = []
+        for day in dates:
+            if day in histories[series_id]:
+                carry = histories[series_id][day]
+            values.append(carry)
+        latest = db.latest(series_id)
+        series_payloads.append(
+            {
+                "id": series_id,
+                "name": definition.name,
+                "shortName": definition.short_name,
+                "unit": definition.unit,
+                "category": definition.category,
+                "color": SERIES_COLORS.get(series_id, "#dcdede"),
+                "source": latest["source"] if latest else "none",
+                "sourceLabel": SOURCE_LABELS.get(latest["source"], "未接入") if latest else "未接入",
+                "values": values,
+            }
+        )
+    return {"start": start, "end": dates[-1] if dates else start, "dates": dates, "series": series_payloads}
+
+
+def _parse_series_ids(request: Request) -> list[str]:
+    requested = request.q_list("series")
+    if not requested:
+        return ["DGS10", "DGS30", "DGS2", "EFFR"]
+    series_ids: list[str] = []
+    for raw in requested:
+        key = raw.upper()
+        if key not in SERIES_BY_ID:
+            raise ValidationError(
+                f"未知序列 {raw}", details={"supported": list(SERIES_BY_ID)}
+            )
+        if key not in series_ids:
+            series_ids.append(key)
+    return series_ids
+
+
+def _as_float(request: Request, key: str, default: float) -> float:
+    raw = request.q(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValidationError(f"参数 {key} 必须为数字") from exc
+
+
+def create_router(context: AppContext) -> Router:
+    router = Router()
+    db = context.db
+    sync = context.sync
+
+    # ------------------------------------------------------------------ #
+    # 系统
+    # ------------------------------------------------------------------ #
+    def health(request: Request) -> dict:
+        return {
+            "status": "ok",
+            "app": APP_NAME,
+            "version": APP_VERSION,
+            "uptimeSeconds": round(time.monotonic() - context.started_at, 1),
+            "time": now_iso(),
+        }
+
+    def system_info(request: Request) -> dict:
+        mode = data_mode(db)
+        return {
+            "app": {
+                "name": APP_NAME,
+                "title": APP_TITLE,
+                "version": APP_VERSION,
+                "description": "利率预期对市场公司估值水位映射跟踪系统",
+            },
+            "server": {
+                "host": config.HOST,
+                "port": config.PORT,
+                "startedAt": context.started_iso,
+                "frontendBuilt": (config.FRONTEND_DIST / "index.html").exists(),
+            },
+            "data": {
+                "mode": mode,
+                "modeLabel": DATA_MODE_LABELS.get(mode, mode),
+                "syncStart": config.SYNC_START_DATE,
+                "coverage": coverage_summary(db),
+                "series": series_status(db),
+                "lastSyncAt": db.get_meta("last_sync_at"),
+                "autoSync": config.AUTO_SYNC,
+            },
+            "sync": sync.status(),
+            "syncRuns": latest_runs(db, 8),
+        }
+
+    def sync_status(request: Request) -> dict:
+        return sync.status()
+
+    def sync_trigger(request: Request) -> dict:
+        payload = request.json
+        raw_series = payload.get("series")
+        series_ids = None
+        if raw_series is not None:
+            if not isinstance(raw_series, list):
+                raise ValidationError("series 必须为数组")
+            series_ids = [str(item) for item in raw_series]
+        trigger = str(payload.get("trigger") or "manual")
+        wait = (request.q("wait") or "").lower() in {"1", "true", "yes"}
+        if wait:
+            result = sync.run(series_ids, trigger=trigger)
+            return {"accepted": True, "synchronous": True, "result": result}
+        return sync.trigger(series_ids, trigger=trigger)
+
+    def sync_runs(request: Request) -> dict:
+        return {"runs": latest_runs(db, request.q_int("limit", 10, 1, 50))}
+
+    # ------------------------------------------------------------------ #
+    # 行情
+    # ------------------------------------------------------------------ #
+    def rates_latest(request: Request) -> dict:
+        latest = db.latest("DGS10")
+        return {
+            "asOf": latest["date"] if latest else None,
+            "series": series_status(db),
+        }
+
+    def rates_series(request: Request) -> dict:
+        mode = data_mode(db)
+        return {
+            "mode": mode,
+            "modeLabel": DATA_MODE_LABELS.get(mode, mode),
+            "series": series_status(db),
+            "coverage": coverage_summary(db),
+        }
+
+    def rates_history(request: Request) -> dict:
+        series_ids = _parse_series_ids(request)
+        days = request.q_int("days", 730, 30, 10000)
+        start = (date.today() - timedelta(days=days)).isoformat()
+        aligned = _aligned_history(db, series_ids, start)
+        aligned["days"] = days
+        aligned["mode"] = data_mode(db)
+        return aligned
+
+    def rates_export(request: Request) -> Response:
+        series_ids = _parse_series_ids(request)
+        days = request.q_int("days", 730, 30, 10000)
+        start = (date.today() - timedelta(days=days)).isoformat()
+        aligned = _aligned_history(db, series_ids, start)
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["date", *[SERIES_BY_ID[item].short_name for item in series_ids]])
+        for index, day in enumerate(aligned["dates"]):
+            writer.writerow(
+                [day, *["" if s["values"][index] is None else s["values"][index] for s in aligned["series"]]]
+            )
+        filename = f"valuemeasure-rates-{today_iso()}.csv"
+        return Response(
+            buffer.getvalue().encode("utf-8-sig"),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # ------------------------------------------------------------------ #
+    # 活跃市值 0AMV
+    # ------------------------------------------------------------------ #
+    def _amv_source(request: Request) -> tuple[str, dict]:
+        key = (request.q("source") or "compass").strip()
+        meta = AMV_SOURCES.get(key)
+        if not meta:
+            raise ValidationError("source 必须是 compass 或 model")
+        return key, meta
+
+    def _amv_items(source_id: str) -> list[dict]:
+        rows = db.candles(source_id)
+        items = []
+        previous = None
+        for row in rows:
+            close = row["close"]
+            change = close - previous if previous is not None else None
+            change_pct = (change / previous * 100) if previous and change is not None else None
+            amplitude_pct = ((row["high"] - row["low"]) / previous * 100) if previous else None
+            intraday_pct = ((close / row["open"] - 1) * 100) if row["open"] else None
+            items.append(
+                {
+                    "date": row["date"],
+                    "open": round(row["open"], 2),
+                    "high": round(row["high"], 2),
+                    "low": round(row["low"], 2),
+                    "close": round(close, 2),
+                    "change": round(change, 2) if change is not None else None,
+                    "changePct": round(change_pct, 2) if change_pct is not None else None,
+                    "intradayPct": round(intraday_pct, 2) if intraday_pct is not None else None,
+                    "amplitudePct": round(amplitude_pct, 2) if amplitude_pct is not None else None,
+                    "direction": "up" if close >= row["open"] else "down",
+                    "source": row["source"],
+                }
+            )
+            previous = close
+        return items
+
+    def amv_sources(request: Request) -> dict:
+        sources = []
+        for key, meta in AMV_SOURCES.items():
+            items = _amv_items(meta["seriesId"])
+            if not items:
+                continue
+            sources.append(
+                {
+                    "id": key,
+                    "seriesId": meta["seriesId"],
+                    "label": meta["label"],
+                    "source": meta["source"],
+                    "sourceLabel": (
+                        "指南针实际快照"
+                        if items[-1].get("source") == "manual_snapshot"
+                        else "腾讯全A同步"
+                        if items[-1].get("source") == "tencent_sync"
+                        else "东财全A同步"
+                        if items[-1].get("source") == "eastmoney_sync"
+                        else "指南针截图 + 东财同步"
+                        if key == "compass"
+                        else SOURCE_LABELS.get(meta["source"], meta["source"])
+                    ),
+                    "description": meta["description"],
+                    "count": len(items),
+                    "first": items[0]["date"] if items else None,
+                    "last": items[-1]["date"] if items else None,
+                    "latest": items[-1] if items else None,
+                }
+            )
+        return {"sources": sources}
+
+    def amv_kline(request: Request) -> dict:
+        key, meta = _amv_source(request)
+        start = (request.q("start") or "").strip() or None
+        end = (request.q("end") or "").strip() or None
+        limit = request.q_int("limit", 0, 0, 5000)
+        items = _amv_items(meta["seriesId"])
+        if start:
+            items = [item for item in items if item["date"] >= start]
+        if end:
+            items = [item for item in items if item["date"] <= end]
+        if limit and len(items) > limit:
+            items = items[-limit:]
+        return {
+            "source": key,
+            "seriesId": meta["seriesId"],
+            "label": meta["label"],
+            "sourceLabel": SOURCE_LABELS.get(meta["source"], meta["source"]),
+            "unit": "点",
+            "count": len(items),
+            "first": items[0]["date"] if items else None,
+            "last": items[-1]["date"] if items else None,
+            "items": items,
+        }
+
+    def amv_latest(request: Request) -> dict:
+        key, meta = _amv_source(request)
+        items = _amv_items(meta["seriesId"])
+        if not items:
+            raise ValidationError("没有可用的 0AMV 数据")
+        latest = items[-1]
+        latest_source = latest.get("source") or meta["source"]
+        return {
+            **latest,
+            "source": key,
+            "seriesId": meta["seriesId"],
+            "label": meta["label"],
+            "sourceLabel": SOURCE_LABELS.get(latest_source, latest_source),
+            "unit": "点",
+        }
+
+    def amv_export(request: Request) -> Response:
+        key, meta = _amv_source(request)
+        items = _amv_items(meta["seriesId"])
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["date", "open", "high", "low", "close", "change", "change_pct", "intraday_pct", "amplitude_pct"])
+        for item in items:
+            writer.writerow(
+                [
+                    item["date"],
+                    item["open"],
+                    item["high"],
+                    item["low"],
+                    item["close"],
+                    "" if item["change"] is None else item["change"],
+                    "" if item["changePct"] is None else item["changePct"],
+                    "" if item["intradayPct"] is None else item["intradayPct"],
+                    "" if item["amplitudePct"] is None else item["amplitudePct"],
+                ]
+            )
+        filename = f"valuemeasure-amv-{key}-{today_iso()}.csv"
+        return Response(
+            buffer.getvalue().encode("utf-8-sig"),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # ------------------------------------------------------------------ #
+    # 估值大盘
+    # ------------------------------------------------------------------ #
+    def market_snapshot(request: Request) -> dict:
+        return market.build_snapshot(db)
+
+    def market_regime(request: Request) -> dict:
+        from ..engine import regime as regime_engine
+
+        rate_change = _as_float(request, "rateChangeBp", 0.0)
+        earnings_change = _as_float(request, "earningsChange", 0.0)
+        return regime_engine.classify(
+            rate_change_bp=rate_change, earnings_change=earnings_change
+        )
+
+    def theory(request: Request) -> dict:
+        latest = db.latest("DGS10")
+        rate = latest["value"] / 100.0 if latest else 0.0425
+        current_zone = watermark.zone_for_rate(rate)
+        reference = market.reference_block(rate)
+        return {
+            "currentRate": rate,
+            "currentZone": watermark.zone_payload(current_zone, rate),
+            "currentImpactPct": watermark.impact_per_25bp(rate),
+            "currentDcfImpactPct": reference["impact25UpPct"],
+            "currentMultiple": reference["multiple"],
+            "zones": watermark.water_level_table(),
+            "waterLevels": market.water_levels(rate),
+            "thresholds": {
+                "zones": [zone.upper for zone in watermark.ZONES if zone.upper is not None],
+            },
+            "mwi": {
+                "weights": dict(MWI_WEIGHTS),
+                "normalizers": dict(MWI_NORMALIZERS),
+                "levels": [{"upper": upper, "label": label, "tone": tone} for upper, label, tone in watermark.MWI_LEVELS],
+            },
+            "referenceModel": dict(REFERENCE_MODEL),
+            "shockLadder": list(SHOCK_LADDER),
+            "formulas": [
+                {
+                    "id": "perpetuity",
+                    "title": "永续年金",
+                    "expression": "V = CF / r",
+                    "note": "最基础的估值水位关系：分母利率决定估值中枢。",
+                },
+                {
+                    "id": "gordon",
+                    "title": "戈登增长",
+                    "expression": "V = CF₁ / (r − g)",
+                    "note": "引入长期增长 g 后，净贴现率变为 r − g，增长可对冲部分利率压力。",
+                },
+                {
+                    "id": "elasticity",
+                    "title": "边际敏感度",
+                    "expression": "ΔV/V ≈ −Δr / (r − g)",
+                    "note": "估值对利率的敏感度与利率的平方成反比；低利率环境下 25bp 冲击被放大。",
+                },
+                {
+                    "id": "duration",
+                    "title": "有效久期",
+                    "expression": "D = −(V₊ − V₋) / (2 · V · Δy)",
+                    "note": "对整条利率路径做 ±25bp 中心差分，衡量组合的利率风险敞口。",
+                },
+                {
+                    "id": "mwi",
+                    "title": "综合水位指数",
+                    "expression": "MWI = ω₁(r/r_max) − ω₂(g/g_max) + ω₃(rp/rp_max)",
+                    "note": "标准化后映射到 0~100：高读数代表高压紧缩水位。",
+                },
+            ],
+        }
+
+    # ------------------------------------------------------------------ #
+    # 估值观测场
+    # ------------------------------------------------------------------ #
+    def valuation_defaults(request: Request) -> dict:
+        return market.build_defaults(db)
+
+    def valuation_presets(request: Request) -> dict:
+        return {"presets": valuation.get_presets()}
+
+    def valuation_evaluate(request: Request) -> dict:
+        payload = request.json
+        assumptions = Assumptions.from_payload(payload)
+        compare_raw = payload.get("compareTargetRate")
+        compare_target: float | None = None
+        if compare_raw is not None and compare_raw != "":
+            try:
+                compare_target = float(compare_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("对比情景目标利率必须为数字") from exc
+        shock_raw = payload.get("shockBp", 25)
+        try:
+            shock_bp = float(shock_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("冲击幅度必须为数字") from exc
+        result = valuation.evaluate(
+            assumptions, compare_target_rate=compare_target, shock_bp=shock_bp
+        )
+
+        latest = db.latest("DGS10")
+        market_rate = latest["value"] / 100.0 if latest else assumptions.base_rate
+        zone = watermark.zone_for_rate(market_rate)
+        result["market"] = {
+            "rate": market_rate,
+            "date": latest["date"] if latest else None,
+            "zone": watermark.zone_payload(zone, market_rate),
+            "impactPer25bpPct": watermark.impact_per_25bp(market_rate),
+            "dataMode": data_mode(db),
+        }
+        result["dataAsOf"] = latest["date"] if latest else None
+        return result
+
+    # ------------------------------------------------------------------ #
+    # A 股公司
+    # ------------------------------------------------------------------ #
+    def stock_search(request: Request) -> dict:
+        query = (request.q("q") or "").strip()
+        if not query:
+            raise ValidationError("请输入股票代码或名称")
+        return {"query": query, "results": stocks.search_stocks(query)}
+
+    def stock_financials(request: Request) -> dict:
+        code = (request.q("code") or "").strip()
+        if not code:
+            raise ValidationError("请输入股票代码，例如 600519")
+        company = stocks.fetch_company(code)
+        payload = dict(company)
+        payload["suggested"] = dict(company.get("suggested") or {})
+        latest = db.latest("DGS10")
+        base_rate = latest["value"] / 100.0 if latest else 0.0425
+        payload["suggested"].update(
+            {
+                "baseRate": round(base_rate, 4),
+                "targetRate": round(max(0.001, base_rate - 0.01), 4),
+                "compareTargetRate": round(max(0.001, base_rate - 0.02), 4),
+                "pathShape": "linear",
+            }
+        )
+        payload["marketRate"] = base_rate
+        payload["marketRateDate"] = latest["date"] if latest else None
+        payload["dataMode"] = data_mode(db)
+        return payload
+
+    # ------------------------------------------------------------------ #
+    # 长期跟踪
+    # ------------------------------------------------------------------ #
+    def track_require_code(request: Request) -> str:
+        code = (request.q("code") or "").strip()
+        if not code:
+            raise ValidationError("缺少 code 参数")
+        return code
+
+    def track_list(request: Request) -> dict:
+        return track.list_payload(db)
+
+    def track_detail(request: Request) -> dict:
+        source = (request.q("source") or "stock").strip().lower()
+        return track.detail_with_source(
+            db,
+            track_require_code(request),
+            request.q_int("limit", 260, 60, 520),
+            source=source,
+        )
+
+    def track_darkpool(request: Request) -> dict:
+        return track.darkpool_payload(db, track_require_code(request))
+
+    def track_darkpool_refresh(request: Request) -> dict:
+        payload = request.json
+        code = str(payload.get("code") or request.q("code") or "").strip()
+        if not code:
+            raise ValidationError("缺少 code")
+        return track.darkpool_payload(db, code, refresh=True)
+
+    def track_perp(request: Request) -> dict:
+        return track.perp_payload(db, track_require_code(request))
+
+    def track_perp_refresh(request: Request) -> dict:
+        payload = request.json
+        code = str(payload.get("code") or request.q("code") or "").strip()
+        if not code:
+            raise ValidationError("缺少 code")
+        return track.perp_payload(db, code, refresh=True)
+
+    def track_perp_export(request: Request) -> Response:
+        payload = track.perp_payload(db, track_require_code(request))
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(
+            [
+                "date",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "notional",
+                "stock_close",
+                "premium_pct",
+                "weekend",
+            ]
+        )
+        for row in payload["rows"]:
+            writer.writerow(
+                [
+                    row["date"],
+                    row["open"],
+                    row["high"],
+                    row["low"],
+                    row["close"],
+                    row["volume"],
+                    row["notional"],
+                    "" if row["stockClose"] is None else row["stockClose"],
+                    "" if row["premium"] is None else row["premium"],
+                    "yes" if row["weekend"] else "no",
+                ]
+            )
+        filename = f"valuemeasure-perp-{payload['coin'].replace(':', '-')}-{today_iso()}.csv"
+        return Response(
+            buffer.getvalue().encode("utf-8-sig"),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    def track_darkpool_export(request: Request) -> Response:
+        payload = track.darkpool_payload(db, track_require_code(request))
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(
+            [
+                "date",
+                "off_volume",
+                "short_volume",
+                "short_exempt_volume",
+                "off_share_pct",
+                "short_ratio_pct",
+                "daily_volume",
+            ]
+        )
+        for row in payload["rows"]:
+            writer.writerow(
+                [
+                    row["date"],
+                    row["totalVolume"],
+                    row["shortVolume"],
+                    row["shortExemptVolume"],
+                    "" if row["offShare"] is None else row["offShare"],
+                    "" if row["shortRatio"] is None else row["shortRatio"],
+                    "" if row["dailyVolume"] is None else row["dailyVolume"],
+                ]
+            )
+        filename = f"valuemeasure-offexchange-{payload['code']}-{today_iso()}.csv"
+        return Response(
+            buffer.getvalue().encode("utf-8-sig"),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    def track_draft(request: Request) -> dict:
+        return track.draft_plan(db, track_require_code(request))
+
+    def track_add(request: Request) -> dict:
+        payload = request.json
+        code = str(payload.get("code") or "").strip()
+        if not code:
+            raise ValidationError("请输入股票代码")
+        raw_group = payload.get("groupId", payload.get("group_id"))
+        group_id = None
+        if raw_group not in (None, "", 0, "0"):
+            try:
+                group_id = int(raw_group)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("分组 id 必须是整数") from exc
+        result = track.add(db, code, payload.get("name"), group_id)
+        result["list"] = track.list_payload(db)
+        return result
+
+    def track_save(request: Request) -> dict:
+        payload = request.json
+        if not str(payload.get("code") or "").strip():
+            raise ValidationError("缺少 code")
+        item = track.save_plan(db, payload)
+        return {"item": item, "list": track.list_payload(db)}
+
+    def track_remove(request: Request) -> dict:
+        payload = request.json
+        code = str(payload.get("code") or "").strip()
+        if not code:
+            raise ValidationError("缺少 code")
+        result = track.remove(db, code)
+        result["list"] = track.list_payload(db)
+        return result
+
+    def track_refresh(request: Request) -> dict:
+        payload = request.json
+        code = str(payload.get("code") or request.q("code") or "").strip() or None
+        return track.refresh(db, code)
+
+    def track_event_add(request: Request) -> dict:
+        payload = request.json
+        event = track.add_event(db, payload)
+        return {"event": event, "events": db.track_events(event.get("code"))}
+
+    def track_event_remove(request: Request) -> dict:
+        return track.remove_event(db, request.json)
+
+    # ------------------------------------------------------------------ #
+    # 交易前必看 · 经验总结
+    # ------------------------------------------------------------------ #
+    def lessons_list(request: Request) -> dict:
+        return lessons.list_payload()
+
+    def lessons_case(request: Request) -> dict:
+        case_id = (request.q("id") or "").strip()
+        if not case_id:
+            raise ValidationError("缺少案例 id")
+        return lessons.case_payload(case_id)
+
+    def track_group_save(request: Request) -> dict:
+        return track.save_group(db, request.json)
+
+    def track_group_remove(request: Request) -> dict:
+        return track.remove_group(db, request.json)
+
+    def track_group_assign(request: Request) -> dict:
+        return track.assign_group(db, request.json)
+
+    # ------------------------------------------------------------------ #
+    # 路由注册
+    # ------------------------------------------------------------------ #
+    router.get("/api/health", health)
+    router.get("/api/system/info", system_info)
+    router.get("/api/system/sync/status", sync_status)
+    router.post("/api/system/sync", sync_trigger)
+    router.get("/api/system/sync/runs", sync_runs)
+
+    router.get("/api/rates/latest", rates_latest)
+    router.get("/api/rates/series", rates_series)
+    router.get("/api/rates/history", rates_history)
+    router.get("/api/rates/export", rates_export)
+
+    router.get("/api/amv/sources", amv_sources)
+    router.get("/api/amv/kline", amv_kline)
+    router.get("/api/amv/latest", amv_latest)
+    router.get("/api/amv/export.csv", amv_export)
+
+    router.get("/api/stocks/search", stock_search)
+    router.get("/api/stocks/financials", stock_financials)
+
+    router.get("/api/track/list", track_list)
+    router.get("/api/track/detail", track_detail)
+    router.get("/api/track/darkpool", track_darkpool)
+    router.post("/api/track/darkpool/refresh", track_darkpool_refresh)
+    router.get("/api/track/perp", track_perp)
+    router.post("/api/track/perp/refresh", track_perp_refresh)
+    router.get("/api/track/perp/export.csv", track_perp_export)
+    router.get("/api/track/darkpool/export.csv", track_darkpool_export)
+    router.get("/api/track/draft", track_draft)
+    router.post("/api/track/add", track_add)
+    router.post("/api/track/save", track_save)
+    router.post("/api/track/remove", track_remove)
+    router.post("/api/track/refresh", track_refresh)
+    router.post("/api/track/event", track_event_add)
+    router.post("/api/track/event/remove", track_event_remove)
+
+    router.get("/api/lessons", lessons_list)
+    router.get("/api/lessons/case", lessons_case)
+    router.post("/api/track/group/save", track_group_save)
+    router.post("/api/track/group/remove", track_group_remove)
+    router.post("/api/track/group/assign", track_group_assign)
+
+    router.get("/api/market/snapshot", market_snapshot)
+    router.get("/api/market/regime", market_regime)
+    router.get("/api/theory", theory)
+
+    router.get("/api/valuation/defaults", valuation_defaults)
+    router.get("/api/valuation/presets", valuation_presets)
+    router.post("/api/valuation/evaluate", valuation_evaluate)
+
+    return router
