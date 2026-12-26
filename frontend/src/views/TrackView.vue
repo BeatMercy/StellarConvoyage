@@ -802,13 +802,15 @@ onMounted(async () => {
       </template>
     </PanelCard>
 
-    <PanelCard v-if="detail && !detail.pending" ref="detailRef" title="个股与信号">
+    <PanelCard v-if="(detail && !detail.pending) || detailLoading" ref="detailRef" title="个股与信号">
       <template #titleExtra>
-        <span class="badge teal">{{ detail.item.board || detail.item.market }}</span>
-        <span v-if="isPerpSeries" class="badge violet">暗盘 24/7</span>
+        <template v-if="detail">
+          <span class="badge teal">{{ detail.item.board || detail.item.market }}</span>
+          <span v-if="isPerpSeries" class="badge violet">暗盘 24/7</span>
+        </template>
       </template>
       <template #actions>
-        <div v-if="detail.item.market === 'US'" class="tk-series-switch">
+        <div v-if="detail && detail.item.market === 'US'" class="tk-series-switch">
           <button
             class="tk-series-btn"
             :class="{ active: !isPerpSeries }"
@@ -827,13 +829,13 @@ onMounted(async () => {
             暗盘 24/7
           </button>
         </div>
-        <span class="chip" :class="detail.meta.source === 'demo' ? 'amber' : 'green'">
+        <span v-if="detail" class="chip" :class="detail.meta.source === 'demo' ? 'amber' : 'green'">
           {{ sourceLabel }}
         </span>
-        <span class="chip">{{ detail.meta.first }} ~ {{ detail.meta.last }}</span>
+        <span v-if="detail" class="chip">{{ detail.meta.first }} ~ {{ detail.meta.last }}</span>
       </template>
 
-      <div class="tk-hero">
+      <div v-if="detail" class="tk-hero">
         <div class="tk-hero-left">
           <div class="tk-hero-name">
             {{ detail.item.name }}
@@ -865,13 +867,13 @@ onMounted(async () => {
       </div>
 
       <TrackKlineChart
-        :bars="detail.bars"
-        :signals="detail.signals"
+        :bars="detail?.bars || []"
+        :signals="detail?.signals || []"
         :loading="detailLoading"
         height="29.5rem"
       />
 
-      <div class="tk-metrics">
+      <div v-if="detail" class="tk-metrics">
         <div class="tk-metric">
           <span>J（KDJ）</span>
           <b>{{ latest?.j ?? '—' }}</b>
@@ -902,7 +904,7 @@ onMounted(async () => {
         </div>
       </div>
 
-      <p v-if="isPerpSeries" class="tk-series-note">
+      <p v-if="detail && isPerpSeries" class="tk-series-note">
         当前指标基于<strong>暗盘 24/7 日K</strong>（{{ detail.meta.count }} 根 UTC 自然日，含
         {{ perpWeekendBars }} 根周末盘）计算，与「美股现货」用的是同一套通达信主图指标 V2。
         暗盘样本更长，BBI 与 S1/S2 打分在现货序列样本不足时无法计算，现在可以正常给出信号。

@@ -234,6 +234,7 @@ backend/data/*.log
 node_modules/
 frontend/dist/
 frontend/.tmp/
+frontend/.tmp-build/
 frontend/_tmp/
 frontend/_k/
 .vite/

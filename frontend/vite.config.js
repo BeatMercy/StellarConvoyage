@@ -2,7 +2,16 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue({
+      template: {
+        compilerOptions: {
+          // <flux-motion> 是 Web Component，按原生元素编译，事件走 addEventListener
+          isCustomElement: (tag) => tag === 'flux-motion',
+        },
+      },
+    }),
+  ],
   server: {
     port: 5173,
     proxy: {

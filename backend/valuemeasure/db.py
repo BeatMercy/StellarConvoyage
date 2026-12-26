@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -142,6 +144,77 @@ CREATE TABLE IF NOT EXISTS perp_daily (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (symbol, trade_date)
 );
+
+-- 序列同步状态：记录每个标的的覆盖区间、最后成功时间、最后错误与退避时间
+CREATE TABLE IF NOT EXISTS series_state (
+    series_id       TEXT PRIMARY KEY,
+    source          TEXT,
+    rows            INTEGER NOT NULL DEFAULT 0,
+    first_date      TEXT,
+    last_date       TEXT,
+    last_success_at TEXT,
+    last_attempt_at TEXT,
+    last_error      TEXT,
+    next_retry_at   TEXT,
+    fail_count      INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'unknown',
+    note            TEXT,
+    updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_series_state_status ON series_state (status);
+
+-- 数据隔离区：抓回来但不可信 / 不合法的行留档，不污染主表，也不丢证据
+CREATE TABLE IF NOT EXISTS bar_quarantine (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    series_id  TEXT NOT NULL,
+    obs_date   TEXT NOT NULL,
+    payload    TEXT,
+    reason     TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bar_quarantine_series ON bar_quarantine (series_id, obs_date);
+
+-- 回测运行记录：参数 + 结论 + 数据指纹，保证结果可复现
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    params     TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    snapshot   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_backtest_runs_created ON backtest_runs (created_at);
+
+-- 分时（1 分钟）落库：在线源最多只有 5 天窗口，落库后才能回看任意往日
+CREATE TABLE IF NOT EXISTS intraday_bars (
+    series_id  TEXT NOT NULL,
+    obs_date   TEXT NOT NULL,
+    minute     TEXT NOT NULL,
+    open       REAL NOT NULL,
+    high       REAL NOT NULL,
+    low        REAL NOT NULL,
+    close      REAL NOT NULL,
+    volume     REAL NOT NULL DEFAULT 0,
+    amount     REAL NOT NULL DEFAULT 0,
+    avg        REAL,
+    source     TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (series_id, obs_date, minute)
+);
+CREATE INDEX IF NOT EXISTS idx_intraday_bars_date
+    ON intraday_bars (series_id, obs_date);
+
+-- 分时按日汇总：记录每个标的每天的分时是否完整、来源与抓取时间
+CREATE TABLE IF NOT EXISTS intraday_sessions (
+    series_id   TEXT NOT NULL,
+    obs_date    TEXT NOT NULL,
+    bars        INTEGER NOT NULL DEFAULT 0,
+    pre_close   REAL,
+    source      TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    PRIMARY KEY (series_id, obs_date)
+);
+CREATE INDEX IF NOT EXISTS idx_intraday_sessions_date
+    ON intraday_sessions (obs_date);
 """
 
 
@@ -199,6 +272,15 @@ class Database:
             }
             if "group_id" not in item_columns:
                 connection.execute("ALTER TABLE track_items ADD COLUMN group_id INTEGER")
+            # 旧库补列：失败计数用于失败冷却（退避）
+            state_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(series_state)").fetchall()
+            }
+            if "fail_count" not in state_columns:
+                connection.execute(
+                    "ALTER TABLE series_state ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0"
+                )
         self._initialized = True
 
     # ------------------------------------------------------------------ #
@@ -878,6 +960,160 @@ class Database:
     # ------------------------------------------------------------------ #
     # 元数据
     # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    # 分时（1 分钟）落库
+    # ------------------------------------------------------------------ #
+    def upsert_intraday_bars(
+        self,
+        series_id: str,
+        day: str,
+        bars: Iterable[dict],
+        source: str,
+        pre_close: float | None = None,
+    ) -> int:
+        """把某一天的分时写入库中（按分钟点 upsert，同一分钟可被刷新）。"""
+        key = str(series_id)
+        target_day = str(day)[:10]
+        records = []
+        stamp = now_iso()
+        for bar in bars:
+            minute = str(bar.get("time") or "")[:5]
+            if len(minute) != 5 or minute[2] != ":":
+                continue
+            try:
+                close_v = float(bar.get("close") or 0.0)
+                open_v = float(bar.get("open") or close_v)
+                high_v = float(bar.get("high") or close_v)
+                low_v = float(bar.get("low") or close_v)
+            except (TypeError, ValueError):
+                continue
+            if close_v <= 0:
+                continue
+            avg = bar.get("avg")
+            records.append(
+                (
+                    key,
+                    target_day,
+                    minute,
+                    open_v,
+                    max(high_v, open_v, close_v),
+                    min(low_v, open_v, close_v),
+                    close_v,
+                    max(0.0, float(bar.get("volume") or 0.0)),
+                    max(0.0, float(bar.get("amount") or 0.0)),
+                    float(avg) if avg is not None else None,
+                    str(source),
+                    stamp,
+                )
+            )
+        if not records:
+            return 0
+        with self._write_lock, self.session() as connection:
+            connection.executemany(
+                """
+                INSERT INTO intraday_bars (
+                    series_id, obs_date, minute, open, high, low, close,
+                    volume, amount, avg, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (series_id, obs_date, minute) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    volume = excluded.volume,
+                    amount = excluded.amount,
+                    avg = excluded.avg,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                records,
+            )
+        with self._write_lock, self.session() as connection:
+            connection.execute(
+                """
+                INSERT INTO intraday_sessions (series_id, obs_date, bars, pre_close, source, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (series_id, obs_date) DO UPDATE SET
+                    bars = excluded.bars,
+                    pre_close = excluded.pre_close,
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    key,
+                    target_day,
+                    len(records),
+                    float(pre_close) if pre_close else None,
+                    str(source),
+                    stamp,
+                ),
+            )
+        return len(records)
+
+    def intraday_dates(self, series_id: str) -> list[str]:
+        """本地已落库的分时交易日（倒序，最新在前）。"""
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT obs_date FROM intraday_bars WHERE series_id = ? "
+                "ORDER BY obs_date DESC",
+                (str(series_id),),
+            ).fetchall()
+        return [row["obs_date"] for row in rows]
+
+    def intraday_session(
+        self,
+        series_id: str,
+        day: str,
+    ) -> dict | None:
+        """读取某一天已落库的分时。"""
+        key = str(series_id)
+        target_day = str(day)[:10]
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT minute, open, high, low, close, volume, amount, avg "
+                "FROM intraday_bars WHERE series_id = ? AND obs_date = ? ORDER BY minute ASC",
+                (key, target_day),
+            ).fetchall()
+            meta = connection.execute(
+                "SELECT pre_close, source, fetched_at FROM intraday_sessions "
+                "WHERE series_id = ? AND obs_date = ?",
+                (key, target_day),
+            ).fetchone()
+        if not rows:
+            return None
+        return {
+            "date": target_day,
+            "preClose": float(meta["pre_close"]) if meta and meta["pre_close"] else 0.0,
+            "preCloseExact": bool(meta and meta["pre_close"]),
+            "source": meta["source"] if meta else "local",
+            "fetchedAt": meta["fetched_at"] if meta else None,
+            "bars": [
+                {
+                    "time": row["minute"],
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row["volume"] or 0),
+                    "amount": float(row["amount"] or 0),
+                    "avg": float(row["avg"]) if row["avg"] is not None else float(row["close"]),
+                }
+                for row in rows
+            ],
+        }
+
+    def intraday_local_coverage(self) -> dict[str, list[str]]:
+        """所有标的本地已落库的分时交易日。"""
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT series_id, obs_date FROM intraday_bars "
+                "GROUP BY series_id, obs_date ORDER BY series_id, obs_date DESC"
+            ).fetchall()
+        coverage: dict[str, list[str]] = {}
+        for row in rows:
+            coverage.setdefault(row["series_id"], []).append(row["obs_date"])
+        return coverage
+
     def get_meta(self, key: str) -> str | None:
         with self.session() as connection:
             row = connection.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
@@ -890,6 +1126,408 @@ class Database:
                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 (key, value, now_iso()),
             )
+
+    # ------------------------------------------------------------------ #
+    # 日线增量合并 + 异常隔离
+    #
+    # 设计动机：行情源随时可能被拒（东财 Remote end closed connection），
+    # 此时任何「整体替换」都会把已经落库的历史抹掉。因此：
+    #   * 新抓到的数据一律「合并」而不是「替换」，历史只增不减；
+    #   * 只在最近 revision_window 根内允许改写旧值（前复权价会随除权调整），
+    #     更深的历史保持原样，保证回测结果可复现；
+    #   * 不合法 / 单位错误（百倍量级）的行进 bar_quarantine 隔离区留档，
+    #     既不污染主表，也不丢证据。
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _bar_quarantine_reason(values: tuple) -> str | None:
+        """校验一行 K 线，返回不合法原因；合法则返回 None。"""
+        if len(values) >= 6:
+            day, open_, high, low, close, volume = values[:6]
+        else:
+            day, open_, high, low, close = values[:5]
+            volume = 0.0
+        try:
+            day_text = str(day)[:10]
+            open_v = float(open_)
+            high_v = float(high)
+            low_v = float(low)
+            close_v = float(close)
+            volume_v = float(volume or 0.0)
+        except (TypeError, ValueError):
+            return "数值无法解析"
+        if len(day_text) != 10 or day_text[4] != "-" or day_text[7] != "-":
+            return f"日期格式异常：{day_text!r}"
+        if min(open_v, high_v, low_v, close_v) <= 0:
+            return "价格非正"
+        if high_v < max(open_v, close_v) or low_v > min(open_v, close_v):
+            return "高低价区间不自洽"
+        if volume_v < 0:
+            return "成交量为负"
+        return None
+
+    def merge_candles(
+        self,
+        series_id: str,
+        rows: Iterable[tuple],
+        source: str,
+        *,
+        revision_window: int = 120,
+    ) -> dict:
+        """把新抓到的日线增量合并进 candles 表。
+
+        返回 {"inserted", "updated", "kept", "quarantined", "rows",
+        "firstDate", "lastDate"}：
+          inserted   = 新增的交易日；
+          updated   = 改写窗口内被刷新的已有交易日；
+          kept      = 因超出改写窗口而保留旧值的历史行；
+          quarantined = 进隔离区的异常行数。
+        """
+        key = str(series_id)
+        stamp = now_iso()
+        to_write: list[tuple] = []
+        bad: list[tuple[str, str, str]] = []
+        inserted = 0
+        updated = 0
+        kept = 0
+
+        with self.session() as connection:
+            existing_rows = connection.execute(
+                "SELECT obs_date FROM candles WHERE series_id = ? ORDER BY obs_date DESC",
+                (key,),
+            ).fetchall()
+        existing_dates = {row["obs_date"] for row in existing_rows}
+        window_start = (
+            existing_rows[int(max(1, revision_window)) - 1]["obs_date"]
+            if len(existing_rows) >= int(max(1, revision_window))
+            else None
+        )
+
+        for row in rows:
+            values = tuple(row)
+            reason = self._bar_quarantine_reason(values)
+            if reason is not None:
+                day = str(values[0])[:10] if values else ""
+                bad.append((day, reason, json.dumps(values, ensure_ascii=False, default=str)))
+                continue
+            if len(values) >= 6:
+                day, open_, high, low, close, volume = values[:6]
+            else:
+                day, open_, high, low, close = values[:5]
+                volume = 0.0
+            day_text = str(day)[:10]
+            if day_text in existing_dates:
+                if window_start is not None and day_text < window_start:
+                    # 超出改写窗口：保留旧值，避免复权因子变化把深层历史改写
+                    kept += 1
+                    continue
+                updated += 1
+            else:
+                inserted += 1
+            to_write.append(
+                (
+                    key,
+                    day_text,
+                    float(open_),
+                    float(high),
+                    float(low),
+                    float(close),
+                    max(0.0, float(volume or 0.0)),
+                    source,
+                    stamp,
+                )
+            )
+
+        if to_write:
+            with self._write_lock, self.session() as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO candles (series_id, obs_date, open, high, low, close, volume, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (series_id, obs_date) DO UPDATE SET
+                        open = excluded.open,
+                        high = excluded.high,
+                        low = excluded.low,
+                        close = excluded.close,
+                        volume = excluded.volume,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    to_write,
+                )
+
+        if bad:
+            self.quarantine_bars(key, bad)
+
+        coverage = self.candle_coverage(key)
+        return {
+            "inserted": inserted,
+            "updated": updated,
+            "kept": kept,
+            "quarantined": len(bad),
+            "rows": int(coverage["rows"]),
+            "firstDate": coverage["firstDate"],
+            "lastDate": coverage["lastDate"],
+        }
+
+    def candle_coverage(self, series_id: str) -> dict:
+        with self.session() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS n, MIN(obs_date) AS first_date, MAX(obs_date) AS last_date "
+                "FROM candles WHERE series_id = ?",
+                (str(series_id),),
+            ).fetchone()
+        return {
+            "rows": int(row["n"]),
+            "firstDate": row["first_date"],
+            "lastDate": row["last_date"],
+        }
+
+    # ------------------------------------------------------------------ #
+    # 异常数据隔离区
+    # ------------------------------------------------------------------ #
+    def quarantine_bars(
+        self,
+        series_id: str,
+        bad_rows: Iterable[tuple[str, str, str]],
+    ) -> int:
+        """把不合法的行写进隔离区留档：主表不受影响，但证据不丢。"""
+        records = [
+            (str(series_id), str(day)[:10], str(payload), str(reason), now_iso())
+            for day, reason, payload in bad_rows
+        ]
+        if not records:
+            return 0
+        with self._write_lock, self.session() as connection:
+            connection.executemany(
+                """
+                INSERT INTO bar_quarantine (series_id, obs_date, payload, reason, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                records,
+            )
+        return len(records)
+
+    def recent_quarantine(self, limit: int = 50) -> list[dict]:
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM bar_quarantine ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------ #
+    # 序列同步状态：覆盖区间 / 最后成功 / 最后错误 / 退避时间
+    # ------------------------------------------------------------------ #
+    def series_state(self, series_id: str) -> dict | None:
+        with self.session() as connection:
+            row = connection.execute(
+                "SELECT * FROM series_state WHERE series_id = ?", (str(series_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def series_states(self) -> list[dict]:
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM series_state ORDER BY series_id ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def note_series_success(
+        self,
+        series_id: str,
+        source: str,
+        *,
+        status: str = "ok",
+        note: str | None = None,
+    ) -> dict:
+        """标记一次成功同步：清零失败计数、记录覆盖区间与最后成功时间。"""
+        key = str(series_id)
+        coverage = self.candle_coverage(key)
+        stamp = now_iso()
+        with self._write_lock, self.session() as connection:
+            connection.execute(
+                """
+                INSERT INTO series_state (
+                    series_id, source, rows, first_date, last_date,
+                    last_success_at, last_attempt_at, last_error, next_retry_at,
+                    fail_count, status, note, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?)
+                ON CONFLICT (series_id) DO UPDATE SET
+                    source = excluded.source,
+                    rows = excluded.rows,
+                    first_date = excluded.first_date,
+                    last_date = excluded.last_date,
+                    last_success_at = excluded.last_success_at,
+                    last_attempt_at = excluded.last_attempt_at,
+                    last_error = NULL,
+                    next_retry_at = NULL,
+                    fail_count = 0,
+                    status = excluded.status,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    key,
+                    str(source),
+                    int(coverage["rows"]),
+                    coverage["firstDate"],
+                    coverage["lastDate"],
+                    stamp,
+                    stamp,
+                    str(status),
+                    note,
+                    stamp,
+                ),
+            )
+        return self.series_state(key) or {}
+
+    def note_series_failure(
+        self,
+        series_id: str,
+        error: str,
+        *,
+        source: str | None = None,
+        backoff_seconds: int | None = None,
+    ) -> dict:
+        """标记一次失败同步：失败计数 +1，并按指数退避写入下次可重试时间。"""
+        key = str(series_id)
+        current = self.series_state(key) or {}
+        fail_count = int(current.get("fail_count") or 0) + 1
+        # 失败时也要反映「本地还留着多少历史」，不能因为一次抓取失败就显示为空
+        coverage = self.candle_coverage(key)
+        if backoff_seconds is None:
+            # 60s → 120s → 240s … 上限 30 分钟，避免反复撞墙被拒
+            backoff_seconds = min(1800, 60 * (2 ** (fail_count - 1)))
+        stamp = now_iso()
+        retry_at = (datetime.now() + timedelta(seconds=int(backoff_seconds))).replace(
+            microsecond=0
+        ).isoformat()
+        with self._write_lock, self.session() as connection:
+            connection.execute(
+                """
+                INSERT INTO series_state (
+                    series_id, source, rows, first_date, last_date,
+                    last_success_at, last_attempt_at, last_error, next_retry_at,
+                    fail_count, status, note, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (series_id) DO UPDATE SET
+                    source = COALESCE(excluded.source, series_state.source),
+                    last_attempt_at = excluded.last_attempt_at,
+                    last_error = excluded.last_error,
+                    next_retry_at = excluded.next_retry_at,
+                    fail_count = excluded.fail_count,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    key,
+                    source or current.get("source"),
+                    int(coverage["rows"]),
+                    coverage["firstDate"] or current.get("first_date"),
+                    coverage["lastDate"] or current.get("last_date"),
+                    current.get("last_success_at"),
+                    stamp,
+                    str(error)[:500],
+                    retry_at,
+                    fail_count,
+                    "error",
+                    current.get("note"),
+                    stamp,
+                ),
+            )
+        return self.series_state(key) or {}
+
+    def series_in_backoff(self, series_id: str) -> bool:
+        """是否仍处于失败冷却期（冷却期内不再重复请求行情源）。"""
+        state = self.series_state(series_id)
+        if not state:
+            return False
+        retry_at = state.get("next_retry_at")
+        if not retry_at:
+            return False
+        return str(retry_at) > now_iso()
+
+    # ------------------------------------------------------------------ #
+    # 回测留档：参数 + 结论 + 数据指纹，保证结果可复现
+    # ------------------------------------------------------------------ #
+    def data_fingerprint(self, series_ids: Iterable[str]) -> dict:
+        """对参与回测的本地日线计算指纹（行数 / 覆盖区间 / 校验和）。
+
+        回测只读本地 SQLite，不发任何外部请求；指纹用于确认
+        「同一份数据 + 同一组参数 = 同一份结论」。
+        """
+        ids = sorted({str(item) for item in series_ids})
+        digest = hashlib.sha256()
+        rows = 0
+        first_date: str | None = None
+        last_date: str | None = None
+        with self.session() as connection:
+            for key in ids:
+                for row in connection.execute(
+                    "SELECT obs_date, open, high, low, close, volume FROM candles "
+                    "WHERE series_id = ? ORDER BY obs_date ASC",
+                    (key,),
+                ).fetchall():
+                    rows += 1
+                    day = str(row["obs_date"])
+                    if first_date is None or day < first_date:
+                        first_date = day
+                    if last_date is None or day > last_date:
+                        last_date = day
+                    digest.update(
+                        "|".join(
+                            [
+                                key,
+                                day,
+                                f"{float(row['open']):.4f}",
+                                f"{float(row['high']):.4f}",
+                                f"{float(row['low']):.4f}",
+                                f"{float(row['close']):.4f}",
+                                f"{float(row['volume'] or 0):.0f}",
+                            ]
+                        ).encode("utf-8")
+                    )
+                    digest.update(b"\n")
+        return {
+            "series": len(ids),
+            "rows": rows,
+            "firstDate": first_date,
+            "lastDate": last_date,
+            "checksum": digest.hexdigest()[:16],
+        }
+
+    def record_backtest_run(
+        self,
+        params: dict,
+        summary: dict,
+        snapshot: dict,
+    ) -> int:
+        with self._write_lock, self.session() as connection:
+            cursor = connection.execute(
+                "INSERT INTO backtest_runs (created_at, params, summary, snapshot) VALUES (?, ?, ?, ?)",
+                (
+                    now_iso(),
+                    json.dumps(params, ensure_ascii=False),
+                    json.dumps(summary, ensure_ascii=False),
+                    json.dumps(snapshot, ensure_ascii=False),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def recent_backtest_runs(self, limit: int = 20) -> list[dict]:
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM backtest_runs ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        result: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            for key in ("params", "summary", "snapshot"):
+                try:
+                    item[key] = json.loads(item[key]) if item[key] else {}
+                except (TypeError, ValueError):
+                    item[key] = {}
+            result.append(item)
+        return result
 
 
 db = Database()

@@ -390,6 +390,21 @@ def _summary(items: list[dict]) -> dict:
     }
 
 
+
+def watchlist(db: Database) -> dict:
+    """分时页签下拉用的轻量清单：只取代码 / 名称 / 市场，不跑指标。"""
+    items = [
+        {
+            "code": item["code"],
+            "name": item.get("name") or item["code"],
+            "market": item.get("market"),
+            "board": item.get("board"),
+            "currency": item.get("currency"),
+        }
+        for item in db.track_items()
+    ]
+    return {"items": items}
+
 def list_payload(db: Database) -> dict:
     groups = db.track_groups()
     groups_by_id = {group["id"]: group for group in groups}
@@ -796,7 +811,8 @@ def add(
         warning = f"行情源不可达（{exc}），已用演示日线占位。"
 
     resolved_name = (name or data.get("name") or item_payload["name"]).strip()
-    db.replace_candles(series_id(info["code"]), _rows(data["bars"]), source)
+    # 增量合并：首次添加时不覆盖历史，异常行进隔离区
+    db.merge_candles(series_id(info["code"]), _rows(data["bars"]), source)
     item_payload["name"] = resolved_name
     item = db.upsert_track_item(item_payload)
     return {"item": item, "source": source, "warning": warning, "bars": len(data["bars"])}
@@ -1021,12 +1037,31 @@ def refresh(db: Database, raw_code: str | None = None) -> dict:
         results: list[dict] = []
         for item in targets:
             info = klines.normalize(item["code"])
-            existing = db.candles(series_id(item["code"]))
+            sid = series_id(item["code"])
+            existing = db.candles(sid)
+            # 失败冷却：上一轮抓取被拒后短时间内不再撞墙，避免被持续限流
+            if db.series_in_backoff(sid) and existing:
+                state = db.series_state(sid) or {}
+                results.append(
+                    {
+                        "code": item["code"],
+                        "ok": False,
+                        "kept": True,
+                        "skipped": True,
+                        "source": existing[-1].get("source"),
+                        "bars": len(existing),
+                        "last": existing[-1]["date"],
+                        "error": state.get("last_error") or "上一轮抓取失败，冷却中",
+                        "retryAt": state.get("next_retry_at"),
+                    }
+                )
+                continue
             try:
                 data = klines.fetch_daily(info, config.TRACK_KLINE_LIMIT)
                 source = data.get("source") or "eastmoney"
                 error = None
             except Exception as exc:  # noqa: BLE001
+                db.note_series_failure(sid, str(exc))
                 if existing:
                     results.append(
                         {
@@ -1057,7 +1092,17 @@ def refresh(db: Database, raw_code: str | None = None) -> dict:
                 source = "demo"
                 error = str(exc)
 
-            db.replace_candles(series_id(item["code"]), _rows(data["bars"]), source)
+            # 增量合并而不是整体替换：抓取残缺不会抹掉已落库的历史
+            merge = db.merge_candles(sid, _rows(data["bars"]), source)
+            if error is None:
+                db.note_series_success(
+                    sid,
+                    source,
+                    note=(
+                        f"新增 {merge['inserted']} / 刷新 {merge['updated']} / "
+                        f"保留 {merge['kept']} / 隔离 {merge['quarantined']}"
+                    ),
+                )
             resolved_name = (data.get("name") or "").strip()
             if resolved_name and resolved_name != item["name"]:
                 db.upsert_track_item({**item, "name": resolved_name})
@@ -1097,6 +1142,7 @@ def refresh(db: Database, raw_code: str | None = None) -> dict:
                     "bars": len(data["bars"]),
                     "last": data["bars"][-1]["date"] if data["bars"] else None,
                     "error": error,
+                    "merge": merge,
                     "darkpool": darkpool_info,
                     "darkpoolError": darkpool_error,
                     "perp": perp_info,

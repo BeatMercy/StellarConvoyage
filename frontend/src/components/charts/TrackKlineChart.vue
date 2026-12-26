@@ -11,6 +11,8 @@ const props = defineProps({
   signals: { type: Array, default: () => [] },
   height: { type: String, default: '30rem' },
   loading: { type: Boolean, default: false },
+  // Flux Prism 光场：加载等待 + 数据就绪后的完整生成揭示
+  flux: { type: Boolean, default: true },
 })
 
 // 价格标记：可见范围最高 / 最低价 + 最近 30 个交易日最高 / 最低位
@@ -270,5 +272,13 @@ const patch = computed(() => {
 </script>
 
 <template>
-  <BaseChart :option="option" :patch="patch" :height="height" :loading="loading" @datazoom="onDataZoom" />
+  <BaseChart
+    :option="option"
+    :patch="patch"
+    :height="height"
+    :loading="loading"
+    :flux="flux"
+    flux-label="日 K 线与信号生成中"
+    @datazoom="onDataZoom"
+  />
 </template>

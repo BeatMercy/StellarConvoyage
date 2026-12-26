@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>做 T V2.5 · 动态估价原理图解</title>
+<style>
+:root{font-family:system-ui,"Microsoft YaHei",sans-serif;color:#e8eff5;background:#10161e;--text:#a1afbf;--line:#303c49;--green:#55d499;--red:#fa747c}*{box-sizing:border-box}body{margin:0}main{max-width:860px;margin:auto;padding:24px 16px 40px}h1{font-size:clamp(22px,5vw,32px);margin:8px 0 8px}h2{font-size:19px;margin:0 0 12px}p{line-height:1.65;margin:6px 0;color:var(--text)}small{color:var(--text)}.panel{border:1px solid var(--line);background:#17212c;border-radius:15px;padding:20px;margin:20px 0}.eyebrow{font-size:12px;letter-spacing:.08em;color:#8bb0d0}.switch{display:flex;padding:4px;border:1px solid var(--line);border-radius:10px;gap:4px;background:#101821}button{font:inherit;padding:10px 13px;border:1px solid var(--line);border-radius:8px;background:#1e2c39;color:inherit;cursor:pointer}button[aria-pressed=true]{background:#33495c;border-color:#637d91}.switch button{flex:1;font-size:14px}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:17px 0}.metrics span{display:block;font-size:13px;color:var(--text)}.metrics strong{font-size:22px;display:block;font-variant-numeric:tabular-nums}.result{padding:16px;background:#111a23;border-radius:10px;border-left:4px solid var(--green)}.result output{display:block;font-size:clamp(32px,8vw,48px);font-weight:700;font-variant-numeric:tabular-nums}.chart{margin:16px 0}.chart svg{width:100%;height:auto;display:block}.chart svg text{font:11px system-ui,sans-serif;fill:#d0dae3}.legend{display:flex;justify-content:center;flex-wrap:wrap;gap:16px;color:var(--text);font-size:12px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}.control{padding:11px 0}.control label{display:flex;justify-content:space-between;font-size:14px;gap:6px}.control output{font-variant-numeric:tabular-nums}input[type=range]{width:100%;accent-color:#85c2df;margin:11px 0 4px;cursor:pointer}.bounds{display:flex;justify-content:space-between;font-size:11px;color:var(--text)}.reset{width:100%;margin-top:10px}.detail{border-top:1px solid var(--line);margin-top:17px;padding-top:15px}.detail summary{cursor:pointer;color:#a4caea}.math{background:#111a23;padding:12px;border-radius:8px;margin-top:10px;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.7;overflow-wrap:anywhere}.steps{display:grid;gap:16px}.step{display:grid;grid-template-columns:130px 1fr;align-items:center;gap:14px}.step svg{width:100%;height:auto}.step h3{margin:0;font-size:16px}.step p{font-size:13px;margin:4px 0}.foot{font-size:13px;color:var(--text)}@media(max-width:410px){main{padding:18px 11px}.panel{padding:13px}.metrics strong{font-size:19px}.step{grid-template-columns:92px 1fr}.switch button{font-size:12px}}
+</style>
+<main>
+<div class="eyebrow">SAVE / 分时交易指标 · V2.5</div><h1>动态估价原理图解</h1><p>低吸后估算反弹高抛价，逃顶后估算回落低吸价。通过均值回归、历史波动和当前动能，逐步推算参考价格。</p>
+<section class="panel">
+<h2>交互计算器</h2>
+<div class="switch"><button id="buy" aria-pressed="true">买后预测卖价</button><button id="sell" aria-pressed="false">逃后预测吸价</button></div>
+<div class="metrics"><div><span id="anchorName">低吸基准</span><strong id="anchor">100.00</strong></div><div><span>均价参考</span><strong id="avg">101.20</strong></div><div><span>当前价格</span><strong id="current">100.60</strong></div></div>
+<div class="result" id="result"><small id="resultName">预测高抛价</small><output id="target">101.28</output><small id="spread">距原信号价 1.28 元 · 1.28%</small></div>
+<div class="chart"><svg viewBox="0 0 360 185" role="img" aria-label="理论空间、短线限制与最终空间对比">
+<g id="grid"></g><text x="3" y="37">理论空间</text><rect id="gapBar" x="90" y="23" height="21" rx="3" fill="#6294c5"/><rect id="extraBar" y="23" height="21" rx="3" fill="#d99b48"/><text id="theoryTxt" y="38"></text>
+<text x="3" y="82">短线限制</text><rect id="limitBar" x="90" y="68" height="21" rx="3" fill="#949ba5"/><text id="limitTxt" y="83"></text>
+<text x="3" y="127" id="finalLabel">最终空间</text><rect id="finalBar" x="90" y="113" height="21" rx="3"/><text id="finalTxt" y="128"></text><text x="212" y="181" text-anchor="middle" style="font-size:10px;fill:#a1afbf">相对买逃基准价格的距离（元）</text></svg>
+<div class="legend"><span><i style="background:#6294c5"></i>均价回归</span><span><i style="background:#d99b48"></i>波动空间</span></div></div>
+<div class="control"><label for="move">信号后的价格变化 <output id="moveOut">0.60 元</output></label><input id="move" type="range" min="0" max="1.5" step=".05" value=".6"><div class="bounds"><span>0</span><span>1.50 元</span></div></div>
+<div class="control"><label for="amp"><span id="ampName">近期平均上冲幅度</span><output id="ampOut">0.80 元</output></label><input id="amp" type="range" min=".2" max="1.4" step=".1" value=".8"><div class="bounds"><span>0.20</span><span>1.40 元</span></div></div>
+<div class="control"><label for="strength"><span id="strengthName">反弹动能</span><output id="strengthOut">50%</output></label><input id="strength" type="range" min="0" max="1" step=".05" value=".5"><div class="bounds"><span>弱</span><span>中等</span><span>强</span></div></div>
+<button id="reset" class="reset">恢复示例参数</button>
+<details class="detail"><summary>展开当前公式代入过程</summary><div class="math" id="math"></div><p class="foot">此处用固定的均价差 1.20 元演示。实际指标采用信号时与当前参考均价的平均值；无有效均价时用近20点均线替代。</p></details>
+<p class="foot">模拟交互仅演示 V2.5 核心估价公式，不接入行情，简化了信号输入与首次触及锁价。数值不是实时报价。</p>
+</section>
+<section class="panel"><h2>三个核心因素</h2><div class="steps">
+<article class="step"><svg viewBox="0 0 116 90" aria-label="价格向均价回归"><path d="M5 25 L111 25" stroke="#d99b48" stroke-width="2" stroke-dasharray="4 3"/><path d="M5 27 L16 39 L29 35 L42 67 L53 79 L65 62 L74 49 L84 51 L96 30 L111 27" stroke="#6294c5" stroke-width="2.3" fill="none"/><circle cx="53" cy="79" r="4" fill="#fa747c"/><path d="M58 68 L96 30" stroke="#55d499" stroke-width="1.5" stroke-dasharray="3 3"/><text x="8" y="18" font-size="11" fill="#d99b48">均价线</text></svg><div><h3>① 均值回归</h3><p>价格远离分时均价时，反弹或回落可能向均价附近靠拢。均价与买逃基准的差值决定基本回归空间。</p></div></article>
+<article class="step"><svg viewBox="0 0 116 90" aria-label="多个历史窗口的上冲距离"><path d="M4 65 L16 26 L26 47 L40 69 L52 34 L64 48 L74 73 L87 24 L100 48 L112 37" stroke="#6294c5" stroke-width="2" fill="none"/><path d="M4 65 L16 26 M40 69 L52 34 M74 73 L87 24" stroke="#55d499" stroke-width="1.4" stroke-dasharray="3 2"/><g fill="#55d499"><circle cx="16" cy="26" r="3"/><circle cx="52" cy="34" r="3"/><circle cx="87" cy="24" r="3"/></g></svg><div><h3>② 历史波动</h3><p>最近最多30个已结束的15分钟窗口，分别统计上冲与下探距离，取平均值。样本不足时用平均绝对价格变化的三倍近似。</p></div></article>
+<article class="step"><svg viewBox="0 0 116 90" aria-label="较强和较弱的上涨动能"><path d="M8 78 Q30 73 47 63 T105 51" stroke="#9299a5" stroke-width="2" fill="none" stroke-dasharray="4 3"/><path d="M8 78 Q37 71 57 45 T105 15" stroke="#55d499" stroke-width="2.5" fill="none"/><text x="79" y="11" font-size="11" fill="#55d499">强</text><text x="92" y="65" font-size="11" fill="#a1afbf">弱</text></svg><div><h3>③ 动能修正</h3><p>趋势线位置与斜率共同形成0至1的反弹强度，回落强度为1减去反弹强度。动能增强时允许更大的预测距离。</p></div></article>
+</div></section>
+<section class="panel"><h2>如何理解图上的卖与吸</h2><p>理论回归空间再经过短线波动上限约束。买后取两个目标价格中较低的一个，逃后取较高的一个，最终按 QSTEP（默认0.01元）取整。</p><p>默认每段灰色区间首点出现买或逃标记，两套目标独立更新，最近的同向信号旁显示当前预测值。QHOLD=1 时首次触及锁价，下一次同方向信号重新计算；设为0时继续动态估价。</p><p>标注在历史买逃点旁的数字是现在的预测价，不能当成当时已经知道的预测结果。触及与实际成交是不同的事件。</p><p><strong>模型局限</strong> · 权重为经验参数，尚未通过真实行情校准。均价可能不回归，脉冲高低点未必触及委托价，估价也不代表成交概率或保证收益。</p></section>
+<p class="foot">归档版本：V2.5 买逃双向标价原理 · 适用于每点一分钟的分时图解释。</p>
+</main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id), fmt=n=>n.toFixed(2);
+let mode='buy';
+const grid=el('grid'),ns='http://www.w3.org/2000/svg';
+for(let i=0;i<=6;i++){let v=i/2,x=90+70*v;let line=document.createElementNS(ns,'line');for(let [k,y] of Object.entries({x1:x,x2:x,y1:17,y2:145,stroke:'#354450','stroke-width':1}))line.setAttribute(k,y);grid.append(line);let t=document.createElementNS(ns,'text');t.setAttribute('x',x);t.setAttribute('y',160);t.setAttribute('text-anchor','middle');t.setAttribute('font-size','10');t.textContent=v.toFixed(1);grid.append(t)}
+function set(id,value){el(id).textContent=value}
+function attr(id,k,v){el(id).setAttribute(k,v)}
+function render(){let buy=mode==='buy',d=buy?1:-1,a=buy?100:102,m=+el('move').value,amp=+el('amp').value,s=+el('strength').value,avg=a+d*1.2,c=a+d*m,g=1.2*(.70+.35*s),e=amp*(.20+.30*s),th=g+e,lim=m+amp*(.70+.30*s),dist=Math.min(th,lim),t=Math.round((a+d*dist)*100)/100,color=buy?'#55d499':'#fa747c';
+set('anchorName',buy?'低吸基准':'高抛基准');set('anchor',fmt(a));set('avg',fmt(avg));set('current',fmt(c));set('resultName',buy?'预测高抛价':'预测低吸价');set('target',fmt(t));el('target').style.color=color;el('result').style.borderColor=color;set('spread','距原信号价 '+fmt(Math.abs(t-a))+' 元 · '+fmt(Math.abs(t-a)/a*100)+'%');
+set('moveOut',fmt(m)+' 元');set('ampOut',fmt(amp)+' 元');set('strengthOut',Math.round(s*100)+'%');set('ampName',buy?'近期平均上冲幅度':'近期平均下探幅度');set('strengthName',buy?'反弹动能':'回落动能');
+attr('gapBar','width',g*70);attr('extraBar','x',90+g*70);attr('extraBar','width',e*70);
+for(let [id,v] of [['theoryTxt',th],['limitTxt',lim],['finalTxt',dist]]){attr(id,'x',97+v*70);set(id,fmt(v))}
+attr('limitBar','width',lim*70);attr('finalBar','width',dist*70);attr('finalBar','fill',color);el('finalLabel').style.fill=color;
+set('math','均价回归 = 1.20 × (0.70 + 0.35 × '+fmt(s)+') = '+fmt(g)+'；附加波动 = '+fmt(amp)+' × (0.20 + 0.30 × '+fmt(s)+') = '+fmt(e)+'；理论空间 = '+fmt(th)+' 元；短线空间 = '+fmt(m)+' + '+fmt(amp)+' × (0.70 + 0.30 × '+fmt(s)+') = '+fmt(lim)+' 元；最终目标 = '+fmt(a)+(buy?' + ':' − ')+fmt(dist)+' ≈ '+fmt(t)+' 元。');
+el('buy').setAttribute('aria-pressed',String(buy));el('sell').setAttribute('aria-pressed',String(!buy));}
+el('buy').onclick=()=>{mode='buy';render()};el('sell').onclick=()=>{mode='sell';render()};for(let id of ['move','amp','strength'])el(id).oninput=render;el('reset').onclick=()=>{el('move').value=.6;el('amp').value=.8;el('strength').value=.5;render()};render();
+</script></html>

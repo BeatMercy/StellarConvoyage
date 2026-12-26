@@ -22,13 +22,13 @@ from ..config import (
     SHOCK_LADDER,
     SOURCE_LABELS,
 )
-from ..data import stocks
+from ..data import intraday, stocks
 from ..data.status import coverage_summary, data_mode, series_status
 from ..data.sync import SyncService, latest_runs
 from ..db import Database
 from ..engine import valuation, watermark
 from ..engine.valuation import Assumptions
-from ..services import lessons, market, track
+from ..services import backtest, lessons, market, track
 from ..utils.common import now_iso, today_iso
 from ..utils.errors import ValidationError
 from ..web import Request, Response, Router
@@ -691,6 +691,148 @@ def create_router(context: AppContext) -> Router:
         return track.assign_group(db, request.json)
 
     # ------------------------------------------------------------------ #
+    # 分时博弈（分时做 T 回看 / 重播）
+    # ------------------------------------------------------------------ #
+    def intraday_watchlist(request: Request) -> dict:
+        return track.watchlist(db)
+
+    def intraday_series(request: Request) -> dict:
+        code = (request.q("code") or "").strip()
+        if not code:
+            raise ValidationError("缺少 code 参数")
+        return intraday.fetch_series(code, request.q_int("days", 5, 1, 5), db=db)
+
+    def intraday_sync(request: Request) -> dict:
+        """把在线源最近几天的分时落库，累积出可回看的历史。"""
+        payload = request.json or {}
+        codes = payload.get("codes")
+        if codes is not None and not isinstance(codes, list):
+            raise ValidationError("codes 必须是数组")
+        return intraday.sync_local(db, [str(code) for code in codes] if codes else None)
+
+    def intraday_history(request: Request) -> dict:
+        """本地已落库的分时历史：哪些标的、哪些交易日可以直接回看。"""
+        coverage = db.intraday_local_coverage()
+        sessions = []
+        for series, dates in coverage.items():
+            code = series.split(":")[-1]
+            for day in dates:
+                sessions.append({"code": code, "date": day})
+        sessions.sort(key=lambda item: (item["date"], item["code"]), reverse=True)
+        return {"sessions": sessions, "dates": sorted({item["date"] for item in sessions}, reverse=True)}
+
+    # ------------------------------------------------------------------ #
+    # 回测（长期跟踪策略）
+    # ------------------------------------------------------------------ #
+    def _signed_pct_field(payload: dict, key: str, default: float) -> float:
+        """读取带符号的百分比配置项：正数 = 加仓，负数 = 减仓。"""
+        raw = payload.get(key)
+        if raw is None or raw == "":
+            return float(default)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"{key} 必须是数字") from exc
+        if not -100 <= value <= 100:
+            raise ValidationError(f"{key} 必须在 -100 ~ 100 之间")
+        return value
+
+    def backtest_watchlist(request: Request) -> dict:
+        """回测可选标的清单：跟踪列表 + 每只标的本地日线的实际覆盖区间。
+
+        覆盖区间用来提示「这段时间真的有数据」，避免选了区间却全是空跑。
+        """
+        items = []
+        for item in db.track_items():
+            coverage = db.candle_coverage(track.series_id(item["code"]))
+            items.append(
+                {
+                    "code": item["code"],
+                    "name": item.get("name") or item["code"],
+                    "market": item.get("market"),
+                    "board": item.get("board"),
+                    "firstDate": coverage.get("firstDate"),
+                    "lastDate": coverage.get("lastDate"),
+                    "bars": int(coverage.get("rows") or 0),
+                }
+            )
+        spans = [
+            (entry["firstDate"], entry["lastDate"])
+            for entry in items
+            if entry["firstDate"] and entry["lastDate"]
+        ]
+        return {
+            "items": items,
+            "coverage": {
+                "firstDate": min(span[0] for span in spans) if spans else None,
+                "lastDate": max(span[1] for span in spans) if spans else None,
+            },
+        }
+
+    def backtest_runs(request: Request) -> dict:
+        """回测留档列表：参数 + 结论 + 数据指纹，用于复现核对。"""
+        limit = request.q_int("limit", 20, 1, 100)
+        return {"runs": db.recent_backtest_runs(limit)}
+
+    def storage_status(request: Request) -> dict:
+        """数据存储体检：各标的覆盖区间 / 最后成功 / 最后错误 / 冷却时间，
+        以及被隔离的异常行。"""
+        states = []
+        for state in db.series_states():
+            states.append(
+                {
+                    "seriesId": state.get("series_id"),
+                    "source": state.get("source"),
+                    "rows": int(state.get("rows") or 0),
+                    "firstDate": state.get("first_date"),
+                    "lastDate": state.get("last_date"),
+                    "lastSuccessAt": state.get("last_success_at"),
+                    "lastAttemptAt": state.get("last_attempt_at"),
+                    "lastError": state.get("last_error"),
+                    "nextRetryAt": state.get("next_retry_at"),
+                    "failCount": int(state.get("fail_count") or 0),
+                    "status": state.get("status"),
+                    "note": state.get("note"),
+                }
+            )
+        quarantine = db.recent_quarantine(50)
+        return {
+            "series": states,
+            "quarantine": quarantine,
+            "quarantineCount": len(quarantine),
+            "backtestRuns": db.recent_backtest_runs(10),
+        }
+
+    def backtest_run(request: Request) -> dict:
+        payload = request.json
+        codes = payload.get("codes")
+        if codes is not None and not isinstance(codes, list):
+            raise ValidationError("codes 必须是数组")
+        try:
+            params = backtest.BacktestParams(
+                initial_capital=float(payload.get("initialCapital") or 100_000),
+                position_pct=float(payload.get("positionPct") or 20),
+                execution=str(payload.get("execution") or "close"),
+                cost_bps=float(payload.get("costBps", 5)),
+                use_zone_entry=bool(payload.get("useZoneEntry")),
+                min_bars=int(payload.get("minBars") or 60),
+                start_date=payload.get("startDate"),
+                end_date=payload.get("endDate"),
+                trend_filter=bool(payload.get("trendFilter", True)),
+                s1_pct=_signed_pct_field(payload, "s1Pct", -100),
+                b1_pct=_signed_pct_field(payload, "b1Pct", 50),
+                add_pct=_signed_pct_field(payload, "addPct", 100),
+                reduce_pct=_signed_pct_field(payload, "reducePct", -50),
+                use_trend_cross=bool(payload.get("useTrendCross", True)),
+                cross_down_pct=_signed_pct_field(payload, "crossDownPct", -20),
+                cross_up_pct=_signed_pct_field(payload, "crossUpPct", 20),
+                cross_basis=str(payload.get("crossBasis") or "base"),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"回测参数不合法：{exc}") from exc
+        return backtest.run(db, [str(code) for code in codes] if codes else None, params)
+
+    # ------------------------------------------------------------------ #
     # 路由注册
     # ------------------------------------------------------------------ #
     router.get("/api/health", health)
@@ -711,6 +853,16 @@ def create_router(context: AppContext) -> Router:
 
     router.get("/api/stocks/search", stock_search)
     router.get("/api/stocks/financials", stock_financials)
+
+    router.post("/api/backtest", backtest_run)
+    router.get("/api/backtest/runs", backtest_runs)
+    router.get("/api/backtest/watchlist", backtest_watchlist)
+    router.get("/api/data/storage", storage_status)
+
+    router.get("/api/intraday/watchlist", intraday_watchlist)
+    router.get("/api/intraday/series", intraday_series)
+    router.get("/api/intraday/history", intraday_history)
+    router.post("/api/intraday/sync", intraday_sync)
 
     router.get("/api/track/list", track_list)
     router.get("/api/track/detail", track_detail)

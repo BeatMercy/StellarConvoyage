@@ -1,0 +1,156 @@
+/* ============================================================
+   星融通 · Flux Prism 光场层
+   ---------------------------------------------------------------
+   来自 flux-prisma-style-skill 的四种光场效果，本项目用到两种：
+   - wait    图表加载时的引力光场（持续等待）
+   - generate 数据就绪后的完整「生成」揭示（显影 + 金属闪光 + 落定）
+   - pulse   页面底部的「呼吸聚焦」，用户输入数据时触发一次
+   组件内不写样式，全部落在全局样式表。
+   ============================================================ */
+
+/* ============================================================
+   1. 图表光场覆盖层
+   ============================================================ */
+.chart-flux {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  width: 100%;
+  height: 100%;
+  /* 容器是宽幅图表，覆写默认的正方形比例 */
+  aspect-ratio: auto;
+  border-radius: 0.75rem;
+  background: var(--flux-bg, #090b10);
+  opacity: 1;
+  /* 光场只是装饰层，任何时候都不该挡住图表的缩放 / 拖拽 */
+  pointer-events: none;
+  transition: opacity 520ms cubic-bezier(0.05, 0.7, 0.1, 1);
+}
+/* 揭示结束 / 没有数据可揭示时收起，把真实图表让出来 */
+.chart-flux.is-settled {
+  opacity: 0;
+  pointer-events: none;
+}
+/* 等待态：密度低一点、色散收敛，避免长时间等待时刺眼 */
+.chart-flux[effect='wait'] {
+  --flux-density: 0.92;
+  --flux-bend: 0.72;
+  --flux-prism: 0.8;
+  --flux-softness: 1.15;
+  --flux-speed: 0.82;
+}
+/* 生成态：显影时给足亮度与色散 */
+.chart-flux[effect='generate'] {
+  --flux-density: 1;
+  --flux-bend: 1;
+  --flux-prism: 1.05;
+  --flux-flash: 1.15;
+  --flux-speed: 1;
+}
+
+/* ============================================================
+   2. 页面底部 · 呼吸聚焦
+   ---------------------------------------------------------------
+   用户在任意输入框里聚焦或敲字时，页面底边亮起一次呼吸。
+   用 css-only 模式：不建画布，零开销；星芒遮罩沿用 skill 的 fm-pulse 关键帧。
+   ============================================================ */
+.flux-breath {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 90;
+  width: 100%;
+  height: 3.25rem;
+  aspect-ratio: auto;
+  border-radius: 0;
+  pointer-events: none;
+  background: linear-gradient(to top, rgba(8, 10, 16, 0.62), rgba(8, 10, 16, 0) 76%);
+  opacity: 0;
+  animation-duration: var(--_fm-time, 2.91s);
+  animation-timing-function: linear;
+  animation-fill-mode: both;
+  animation-iteration-count: 1;
+}
+.flux-breath::before {
+  content: '';
+  background:
+    radial-gradient(ellipse 30% 21% at 17% 77%, #ff4877, transparent),
+    radial-gradient(ellipse 27% 21% at 71% 78%, #ff4a90, transparent),
+    radial-gradient(ellipse 55% 18% at 50% 98%, #e280ff, transparent);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath fill='white' d='M7 0Q8 6 14 7Q8 8 7 14Q6 8 0 7Q6 6 7 0M21 14Q22 20 28 21Q22 22 21 28Q20 22 14 21Q20 20 21 14'/%3E%3C/svg%3E") 0 0 /
+    calc(3% / var(--flux-density, 1)) auto repeat;
+  opacity: 0;
+}
+/* 两组同款关键帧：切换名字即可让动画重新起播 */
+.flux-breath[data-beat='a'] {
+  animation-name: fm-breath-a;
+}
+.flux-breath[data-beat='b'] {
+  animation-name: fm-breath-b;
+}
+.flux-breath[data-beat='a']::before {
+  animation-name: fm-pulse;
+}
+.flux-breath[data-beat='b']::before {
+  animation-name: fm-pulse-b;
+}
+@keyframes fm-breath-a {
+  0% {
+    opacity: 0;
+  }
+  14% {
+    opacity: 1;
+  }
+  52% {
+    opacity: 0.86;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes fm-breath-b {
+  0% {
+    opacity: 0;
+  }
+  14% {
+    opacity: 1;
+  }
+  52% {
+    opacity: 0.86;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+/* 系统要求减弱动态效果时，页面底部的呼吸不播放 */
+@media (prefers-reduced-motion: reduce) {
+  .flux-breath,
+  .flux-breath::before {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}
+
+/* skill 的 fm-pulse 备用名：内容一致，用于重新触发 */
+@keyframes fm-pulse-b {
+  0%,
+  4% {
+    opacity: 0;
+    filter: blur(3px);
+  }
+  21%,
+  25% {
+    opacity: var(--flux-strength, 1);
+    filter: blur(0.2px) hue-rotate(-12deg);
+  }
+  34% {
+    opacity: calc(0.7 * var(--flux-strength, 1));
+    filter: blur(0.45px) hue-rotate(-80deg);
+  }
+  48%,
+  100% {
+    opacity: 0;
+    filter: blur(2px) hue-rotate(-108deg);
+  }
+}

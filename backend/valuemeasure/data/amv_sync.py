@@ -14,7 +14,7 @@ import json
 import logging
 import time
 import urllib.request
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 
 from ..db import Database
 
@@ -22,7 +22,7 @@ logger = logging.getLogger("valuemeasure.amv_sync")
 
 LAMBDA = 0.9235
 MARKET_TZ = timezone(timedelta(hours=8))
-MARKET_CLOSE = time(15, 5)
+MARKET_CLOSE = dt_time(15, 5)
 PAGE_SIZE = 100
 CLIST_URL = (
     "https://push2.eastmoney.com/api/qt/clist/get?"
@@ -118,9 +118,14 @@ def _fetch_tencent_batch(symbols: list[str]) -> tuple[str | None, list[dict]]:
                 raw_time = parts[30] if len(parts) > 30 else ""
                 if len(raw_time) >= 8 and raw_time[:8].isdigit():
                     quote_date = f"{raw_time[0:4]}-{raw_time[4:6]}-{raw_time[6:8]}"
+                code = str(parts[2])
+                # 腾讯科创板（688/689）成交量单位是股，其余 A 股是手；
+                # 统一换算成「手」，与 Eastmoney f5 及同步公式保持一致。
+                if code.startswith(("688", "689")):
+                    volume = volume / 100.0
                 rows.append(
                     {
-                        "f12": str(parts[2]),
+                        "f12": code,
                         "f2": price,
                         "f17": open_,
                         "f15": high,

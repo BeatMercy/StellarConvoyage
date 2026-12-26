@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppSidebar from './components/AppSidebar.vue'
 import AppTopbar from './components/AppTopbar.vue'
+import FocusBreathBar from './components/FocusBreathBar.vue'
 import SlideTransition from './components/SlideTransition.vue'
 import ToastHost from './components/ToastHost.vue'
 import { NAV_ORDER } from './constants/nav'
@@ -64,5 +65,6 @@ const legacyHref = computed(() =>
     </div>
 
     <ToastHost />
+    <FocusBreathBar />
   </div>
 </template>

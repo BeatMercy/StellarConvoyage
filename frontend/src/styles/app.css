@@ -114,7 +114,8 @@ p {
   min-width: 0;
 }
 .app-footer {
-  padding: 1rem 0 1.75rem;
+  /* 底部留白：给页面固定底部的"呼吸聚焦"光带让位，避免压住页脚文字 */
+  padding: 1rem 0 3.5rem;
   border-top: 0.0625rem solid var(--border-soft);
   color: var(--dim);
   font-size: 0.8125rem;
