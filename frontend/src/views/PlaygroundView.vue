@@ -22,6 +22,12 @@ import CashFlowChart from '../components/charts/CashFlowChart.vue'
 import SensitivityHeatmap from '../components/charts/SensitivityHeatmap.vue'
 
 const route = useRoute()
+const router = useRouter()
+
+// 市场快照与全局提示
+const { state: snapshotState, refresh: refreshSnapshot } = useSnapshot()
+const { push } = useToast()
+
 // 观测场页签：估值实验 / 分时博弈 / 回测（支持 ?tab=intraday、?tab=backtest 直接进入）
 const TAB_KEYS = ['model', 'intraday', 'backtest']
 const TAB_HINTS = {
@@ -50,6 +56,12 @@ const companyLoading = ref(false)
 const companyError = ref('')
 const companySuggestions = ref([])
 const metricKey = ref('')
+
+// 模型默认参数、评估结果与校验错误信息
+const defaults = ref(null)
+const result = ref(null)
+const loading = ref(false)
+const errorText = ref('')
 
 const form = reactive({
   cashFlow: 100,
