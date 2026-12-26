@@ -4,7 +4,7 @@
    来自 flux-prisma-style-skill 的四种光场效果，本项目用到两种：
    - wait    图表加载时的引力光场（持续等待）
    - generate 数据就绪后的完整「生成」揭示（显影 + 金属闪光 + 落定）
-   - pulse   页面底部的「呼吸聚焦」，用户输入数据时触发一次
+   - pulse   页面背景的「呼吸聚焦」，用户输入数据时触发一次
    组件内不写样式，全部落在全局样式表。
    ============================================================ */
 
@@ -49,38 +49,81 @@
 }
 
 /* ============================================================
-   2. 页面底部 · 呼吸聚焦
+   2. 页面背景 · 呼吸聚焦
    ---------------------------------------------------------------
-   用户在任意输入框里聚焦或敲字时，页面底边亮起一次呼吸。
-   用 css-only 模式：不建画布，零开销；星芒遮罩沿用 skill 的 fm-pulse 关键帧。
+   用户在任意输入框里聚焦或敲字时，整个页面的背景亮起一次呼吸。
+   图层固定在最底层：在页面背景之上、所有内容之下，光晕从输入处扩散。
    ============================================================ */
-.flux-breath {
+/* 提高一级特异性：vendor 的 flux-motion[effect=pulse] 自带深色底，
+   日间模式必须压掉，否则整页会蒙上一层深蓝 */
+flux-motion.flux-breath[effect='pulse'] {
   position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 90;
+  inset: 0;
+  /* 页面最底层：内容之下、页面背景之上。
+     用 z-index: 0 而不是 -1 —— 负层级会被页面底色盖住；
+     靠文档顺序（组件放在 app-shell 之前）保证它先绘制、随后被内容覆盖 */
+  z-index: 0;
   width: 100%;
-  height: 3.25rem;
+  height: 100%;
   aspect-ratio: auto;
   border-radius: 0;
+  /* 覆盖 vendor 的深色底：这一层只出光，不带底色 */
+  background: transparent;
   pointer-events: none;
-  background: linear-gradient(to top, rgba(8, 10, 16, 0.62), rgba(8, 10, 16, 0) 76%);
   opacity: 0;
+  /* 星芒压到半透，作为背景肌理而不是主体 */
+  --flux-strength: 0.45;
   animation-duration: var(--_fm-time, 2.91s);
   animation-timing-function: linear;
   animation-fill-mode: both;
   animation-iteration-count: 1;
 }
+/* 底色呼吸：整页铺一层光，焦点处最亮（不带遮罩，才能铺满） */
 .flux-breath::before {
   content: '';
   background:
-    radial-gradient(ellipse 30% 21% at 17% 77%, #ff4877, transparent),
-    radial-gradient(ellipse 27% 21% at 71% 78%, #ff4a90, transparent),
-    radial-gradient(ellipse 55% 18% at 50% 98%, #e280ff, transparent);
+    radial-gradient(
+      ellipse 46% 38% at var(--flux-focus-x, 50%) var(--flux-focus-y, 64%),
+      var(--flux-focus-a, rgba(255, 72, 119, 0.4)),
+      transparent 72%
+    ),
+    radial-gradient(
+      ellipse 62% 50% at calc(var(--flux-focus-x, 50%) + 16%) calc(var(--flux-focus-y, 64%) + 10%),
+      var(--flux-focus-b, rgba(224, 128, 255, 0.26)),
+      transparent 74%
+    ),
+    radial-gradient(
+      ellipse 86% 64% at 50% 108%,
+      var(--flux-focus-c, rgba(96, 84, 255, 0.24)),
+      transparent 78%
+    ),
+    /* 整页底色也跟着一起呼吸，面板之间的留白最明显 */
+    linear-gradient(
+      var(--flux-wash, rgba(255, 72, 119, 0.1)),
+      var(--flux-wash, rgba(96, 84, 255, 0.1))
+    );
+  opacity: 1;
+}
+/* 星芒：单独一层，用 skill 的星形遮罩铺成肌理 */
+.flux-breath::after {
+  content: '';
+  background:
+    radial-gradient(ellipse 30% 21% at 17% 77%, var(--flux-star-a, #ff4877), transparent),
+    radial-gradient(ellipse 27% 21% at 71% 78%, var(--flux-star-b, #ff4a90), transparent),
+    radial-gradient(ellipse 55% 18% at 50% 98%, var(--flux-star-c, #e280ff), transparent);
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath fill='white' d='M7 0Q8 6 14 7Q8 8 7 14Q6 8 0 7Q6 6 7 0M21 14Q22 20 28 21Q22 22 21 28Q20 22 14 21Q20 20 21 14'/%3E%3C/svg%3E") 0 0 /
-    calc(3% / var(--flux-density, 1)) auto repeat;
+    calc(2.2% / var(--flux-density, 1)) auto repeat;
   opacity: 0;
+}
+/* 日间模式：换成冷调靛蓝 / 紫罗兰 / 青绿，白底上才不刺眼 */
+html[data-theme='light'] .flux-breath {
+  --flux-focus-a: rgba(37, 87, 186, 0.17);
+  --flux-focus-b: rgba(106, 63, 181, 0.15);
+  --flux-focus-c: rgba(0, 121, 107, 0.13);
+  --flux-wash: rgba(37, 87, 186, 0.05);
+  --flux-star-a: #7f9ce8;
+  --flux-star-b: #9b86e0;
+  --flux-star-c: #4fb3a8;
 }
 /* 两组同款关键帧：切换名字即可让动画重新起播 */
 .flux-breath[data-beat='a'] {
@@ -89,10 +132,10 @@
 .flux-breath[data-beat='b'] {
   animation-name: fm-breath-b;
 }
-.flux-breath[data-beat='a']::before {
+.flux-breath[data-beat='a']::after {
   animation-name: fm-pulse;
 }
-.flux-breath[data-beat='b']::before {
+.flux-breath[data-beat='b']::after {
   animation-name: fm-pulse-b;
 }
 @keyframes fm-breath-a {
@@ -123,15 +166,15 @@
     opacity: 0;
   }
 }
-/* 系统要求减弱动态效果时，页面底部的呼吸不播放 */
+/* 系统要求减弱动态效果时，页面背景的呼吸不播放 */
 @media (prefers-reduced-motion: reduce) {
   .flux-breath,
-  .flux-breath::before {
+  .flux-breath::before,
+  .flux-breath::after {
     animation: none !important;
     opacity: 0 !important;
   }
 }
-
 /* skill 的 fm-pulse 备用名：内容一致，用于重新触发 */
 @keyframes fm-pulse-b {
   0%,

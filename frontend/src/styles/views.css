@@ -765,6 +765,82 @@
 .tk-table tbody tr {
   cursor: pointer;
 }
+/* 清单过滤框：边输入边过滤，命中不了再去联网搜 */
+.tk-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.875rem;
+  color: var(--dim);
+}
+.tk-search .tk-input {
+  flex: 1;
+  min-width: 0;
+}
+.tk-search-hint {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+/* 分页条 */
+.tk-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  font-size: 0.8125rem;
+}
+.tk-pager-pages {
+  display: inline-flex;
+  gap: 0.25rem;
+}
+.tk-pager-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.tk-pager-size .tk-input {
+  height: 1.75rem;
+  width: auto;
+  padding: 0 1.5rem 0 0.5rem;
+  font-size: 0.75rem;
+}
+/* 联网搜索结果：清单里没有的标的可直接追加 */
+.tk-external {
+  margin-top: 0.75rem;
+  padding: 0.75rem 0.875rem;
+  border-radius: 0.75rem;
+  background: var(--panel-2);
+}
+.tk-external-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.tk-external-row {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.375rem 0;
+  font-size: 0.8125rem;
+}
+.tk-external-row .cell-main {
+  font-weight: 600;
+}
+.tk-external-empty {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
 .tk-sig {
   display: inline-flex;
   align-items: center;

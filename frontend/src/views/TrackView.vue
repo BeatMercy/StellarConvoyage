@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { api } from '../api/client'
@@ -125,6 +125,120 @@ const filteredItems = computed(() => {
   if (activeGroup.value === 'none') return items.value.filter((item) => !item.group)
   return items.value.filter((item) => item.group && item.group.id === activeGroup.value)
 })
+
+/* ============================================================
+   清单过滤 / 分页 / 联网搜索
+   过滤在本地即时生效；本地没命中时再去联网搜索，搜到的可直接加入跟踪
+   ============================================================ */
+const searchText = ref('')
+const searchResults = ref([])
+const searching = ref(false)
+const page = ref(1)
+const pageSize = ref(12)
+let searchTimer = 0
+let searchSeq = 0
+
+// 代码 / 名称 / 跟踪逻辑 / 分组 / 板块，任一命中即算匹配
+const searchedItems = computed(() => {
+  const query = searchText.value.trim().toLowerCase()
+  if (!query) return filteredItems.value
+  return filteredItems.value.filter((item) => {
+    const haystack = [item.code, item.name, item.thesis, item.board, item.market, item.group?.name]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return haystack.includes(query)
+  })
+})
+
+const totalPages = computed(() => Math.max(1, Math.ceil(searchedItems.value.length / pageSize.value)))
+
+const pagedItems = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return searchedItems.value.slice(start, start + pageSize.value)
+})
+
+const pageNumbers = computed(() => {
+  const total = totalPages.value
+  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1)
+  const wanted = new Set([1, total, page.value - 1, page.value, page.value + 1])
+  return [...wanted].filter((value) => value >= 1 && value <= total).sort((a, b) => a - b)
+})
+
+const rangeLabel = computed(() => {
+  const total = searchedItems.value.length
+  if (!total) return '0 条'
+  const start = (page.value - 1) * pageSize.value + 1
+  const end = Math.min(page.value * pageSize.value, total)
+  return start + '-' + end + ' / ' + total + ' 条'
+})
+
+const trackedCodes = computed(() => new Set(items.value.map((item) => item.code)))
+// 联网搜到的、还没在跟踪清单里的标的
+const externalResults = computed(() => searchResults.value.filter((row) => !trackedCodes.value.has(row.code)))
+
+watch(searchText, () => {
+  page.value = 1
+  scheduleSearch()
+})
+watch(activeGroup, () => {
+  page.value = 1
+})
+watch(pageSize, () => {
+  page.value = 1
+})
+watch(searchedItems, () => {
+  if (page.value > totalPages.value) page.value = totalPages.value
+})
+
+function scheduleSearch() {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = 0
+  const query = searchText.value.trim()
+  if (query.length < 2) {
+    searchResults.value = []
+    searching.value = false
+    return
+  }
+  searchTimer = setTimeout(runSearch, 380)
+}
+
+async function runSearch() {
+  const query = searchText.value.trim()
+  if (query.length < 2) return
+  const seq = ++searchSeq
+  searching.value = true
+  try {
+    const data = await api.get('/api/stocks/search', { q: query })
+    if (seq !== searchSeq) return
+    searchResults.value = data.results || []
+  } catch (error) {
+    if (seq !== searchSeq) return
+    searchResults.value = []
+  } finally {
+    if (seq === searchSeq) searching.value = false
+  }
+}
+
+// 联网搜到的标的：点一下直接进跟踪清单
+async function addExternal(row) {
+  adding.value = true
+  try {
+    const body = { code: row.code, name: row.name }
+    if (typeof activeGroup.value === 'number') body.groupId = activeGroup.value
+    const result = await api.post('/api/track/add', body, null, 120000)
+    applyList(result.list)
+    searchResults.value = searchResults.value.filter((item) => item.code !== row.code)
+    selected.value = result.item.code
+    router.replace({ query: { code: result.item.code } })
+    await loadDetail(result.item.code)
+    push(`已加入 ${result.item.name}`, 'success')
+  } catch (error) {
+    push(error.message, 'error')
+  } finally {
+    adding.value = false
+  }
+}
 const jLabel = computed(() => {
   const j = latest.value?.j
   if (j === null || j === undefined) return '—'
@@ -690,6 +804,30 @@ onMounted(async () => {
         </button>
       </div>
 
+      <div class="tk-search">
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.7-3.7" />
+        </svg>
+        <input
+          v-model="searchText"
+          class="tk-input"
+          type="search"
+          placeholder="过滤标的：代码 / 名称 / 跟踪逻辑（如 688126、茅台、半导体）"
+        />
+        <span v-if="searching" class="tk-search-hint">联网搜索中…</span>
+        <button v-else-if="searchText" class="btn btn-ghost btn-xs" @click="searchText = ''">清除</button>
+      </div>
+
       <div v-if="showGroupManager" class="tk-group-manager">
         <p class="tk-group-hint">
           分组完全自定义（例如：核心持仓 / 观察池 / 待买 / 长线底仓）。新建后，在下方「买卖计划 → 分组」里给标的选组。
@@ -731,8 +869,17 @@ onMounted(async () => {
             </tr>
           </thead>
           <tbody>
+            <tr v-if="!pagedItems.length">
+              <td colspan="8" class="empty">
+                {{
+                  searchText.trim()
+                    ? '跟踪清单里没有匹配「' + searchText.trim() + '」的标的'
+                    : '暂无标的'
+                }}
+              </td>
+            </tr>
             <tr
-              v-for="item in filteredItems"
+              v-for="item in pagedItems"
               :key="item.code"
               :class="{ highlight: item.code === selected }"
               @click="selectItem(item.code, $event)"
@@ -796,8 +943,64 @@ onMounted(async () => {
         </table>
       </div>
 
+      <div v-if="searchedItems.length" class="tk-pager">
+        <button
+          class="btn btn-ghost btn-xs"
+          :disabled="page <= 1"
+          @click="page = Math.max(1, page - 1)"
+        >
+          上一页
+        </button>
+        <span class="mono dim">{{ rangeLabel }}</span>
+        <button
+          class="btn btn-ghost btn-xs"
+          :disabled="page >= totalPages"
+          @click="page = Math.min(totalPages, page + 1)"
+        >
+          下一页
+        </button>
+        <span class="tk-pager-pages">
+          <button
+            v-for="number in pageNumbers"
+            :key="number"
+            class="btn btn-xs"
+            :class="{ 'btn-primary': number === page }"
+            @click="page = number"
+          >
+            {{ number }}
+          </button>
+        </span>
+        <label class="tk-pager-size">
+          每页
+          <select v-model.number="pageSize" class="tk-input tk-input-sm">
+            <option :value="12">12</option>
+            <option :value="24">24</option>
+            <option :value="48">48</option>
+          </select>
+          条
+        </label>
+      </div>
+
+      <div v-if="searchText.trim().length >= 2" class="tk-external">
+        <p class="tk-external-title">
+          联网搜索结果
+          <span v-if="searching" class="dim">（搜索中…）</span>
+          <span class="dim">清单里没有的标的，点「加入跟踪」直接追加</span>
+        </p>
+        <div v-for="row in externalResults" :key="row.code" class="tk-external-row">
+          <span class="cell-main">{{ row.name }}</span>
+          <span class="mono dim">{{ row.code }} · {{ row.market }}</span>
+          <button class="btn btn-primary btn-xs" :disabled="adding" @click="addExternal(row)">
+            加入跟踪
+          </button>
+        </div>
+        <p v-if="!searching && !externalResults.length" class="tk-external-empty">
+          没搜到可追加的标的（联网搜索只覆盖 A 股；也可以在上方输入代码直接加入）
+        </p>
+      </div>
+
       <template #footer>
-        <span>{{ filteredItems.length }} / {{ summary.total }} 只标的 · 行情 {{ summary.asOf || '—' }}</span>
+        <span>{{ searchedItems.length }} / {{ summary.total }} 只标的 · 行情 {{ summary.asOf || '—' }}</span>
         <span>计划与信号来自通达信主图指标 V2 的复刻计算</span>
       </template>
     </PanelCard>

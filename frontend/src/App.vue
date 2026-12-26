@@ -32,6 +32,10 @@ const legacyHref = computed(() =>
 </script>
 
 <template>
+  <!-- 呼吸聚焦光场放在最前面：同一层叠上下文里按文档顺序绘制，
+       它先落笔，后面的页面内容再盖上去，于是光场始终待在背景层 -->
+  <FocusBreathBar />
+
   <div class="app-shell">
     <AppSidebar :open="drawerOpen" @navigate="drawerOpen = false" />
     <div v-if="drawerOpen" class="drawer-scrim" @click="drawerOpen = false"></div>
@@ -65,6 +69,5 @@ const legacyHref = computed(() =>
     </div>
 
     <ToastHost />
-    <FocusBreathBar />
   </div>
 </template>

@@ -28,14 +28,18 @@
       })()
     </script>
     <style>
-      html,
-      body {
+      html {
         margin: 0;
         background: #f8f9fb;
         color: #1a1c1e;
       }
-      html[data-theme='dark'],
-      html[data-theme='dark'] body {
+      /* body 背景留空：页面最底层的呼吸光场（z-index: -1）要能透出来 */
+      body {
+        margin: 0;
+        background: transparent;
+        color: #1a1c1e;
+      }
+      html[data-theme='dark'] {
         background: #131416;
         color: #e1e2e6;
       }
