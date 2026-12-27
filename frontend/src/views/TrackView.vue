@@ -221,25 +221,26 @@ async function runSearch() {
 }
 
 /* ============================================================
-   清单折叠：表格纵向占位很大，默认收起，把空间让给 K 线图
+   清单折叠：开关放在面板底部，像 expansion panel 一样收起/展开
+   默认展开；用户手动收起后记住选择
    ============================================================ */
-const LIST_OPEN_KEY = 'xrt-track-list-open'
+const LIST_COLLAPSED_KEY = 'xrt-track-list-collapsed'
 
-function readListOpen() {
+function readListExpanded() {
   try {
-    return localStorage.getItem(LIST_OPEN_KEY) === '1'
+    return localStorage.getItem(LIST_COLLAPSED_KEY) !== '1'
   } catch (error) {
-    return false
+    return true
   }
 }
 
-// 首次进入默认收起；用户手动展开后记住选择
-const listExpanded = ref(readListOpen())
+// 默认展开；用户手动收起后记住选择
+const listExpanded = ref(readListExpanded())
 
 function setListExpanded(next) {
   listExpanded.value = next
   try {
-    localStorage.setItem(LIST_OPEN_KEY, next ? '1' : '0')
+    localStorage.setItem(LIST_COLLAPSED_KEY, next ? '0' : '1')
   } catch (error) {
     // 隐私模式等场景写入失败可忽略
   }
@@ -789,21 +790,6 @@ onMounted(async () => {
     </div>
 
     <PanelCard title="跟踪清单" subtitle="点击行查看 K 线与买卖计划；分组由你自己定义">
-      <template #titleExtra>
-        <button
-          class="tk-list-toggle"
-          type="button"
-          :aria-expanded="listExpanded"
-          :title="listExpanded ? '收起清单，把空间让给 K 线图' : '展开清单'"
-          @click="toggleList"
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-          <span>{{ listExpanded ? '收起' : '展开' }}</span>
-          <b>{{ summary.total || 0 }}</b>
-        </button>
-      </template>
       <template #actions>
         <input
           v-model="addCode"
@@ -1045,6 +1031,19 @@ onMounted(async () => {
 
       <template #footer>
         <span>{{ searchedItems.length }} / {{ summary.total }} 只标的 · 行情 {{ summary.asOf || '—' }}</span>
+        <button
+          class="tk-list-expand"
+          type="button"
+          :aria-expanded="listExpanded"
+          :title="listExpanded ? '收起跟踪清单，把空间让给 K 线图' : '展开跟踪清单'"
+          @click="toggleList"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+          <span>{{ listExpanded ? '收起清单' : '展开清单' }}</span>
+          <b>{{ summary.total || 0 }}</b>
+        </button>
         <span>计划与信号来自通达信主图指标 V2 的复刻计算</span>
       </template>
     </PanelCard>
