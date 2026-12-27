@@ -181,16 +181,16 @@ p {
 .brand-mark {
   width: 3rem;
   height: 3rem;
-  border-radius: 1rem;
-  background: var(--md-sys-color-primary);
-  color: var(--md-sys-color-on-primary);
+  border-radius: 0.9375rem;
+  box-shadow: 0 0.25rem 0.75rem rgba(18, 32, 78, 0.28);
   display: grid;
   place-items: center;
   flex: none;
 }
-.brand-mark svg {
-  width: 1.75rem;
-  height: 1.75rem;
+.brand-mark img {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 .brand-text {
   display: flex;

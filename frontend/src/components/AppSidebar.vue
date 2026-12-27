@@ -29,10 +29,7 @@ const modeLabel = computed(() => state.data?.dataModeLabel || '连接中')
   <aside class="sidebar" :class="{ 'is-open': open }">
     <div class="sidebar-brand">
       <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none">
-          <path d="M12 2.5c.6 4.6 2.9 6.9 7.5 7.5-4.6.6-6.9 2.9-7.5 7.5-.6-4.6-2.9-6.9-7.5-7.5 4.6-.6 6.9-2.9 7.5-7.5Z" fill="currentColor" />
-          <path d="M4.5 20.5c2.4-1.4 4.8-1.4 7.5 0s5.1 1.4 7.5 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".75" />
-        </svg>
+        <img src="/logo-mark.webp" alt="" width="48" height="48" />
       </div>
       <div class="brand-text">
         <span class="brand-name">星融通</span>

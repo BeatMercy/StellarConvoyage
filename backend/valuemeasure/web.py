@@ -135,6 +135,23 @@ a{color:#d6b3b3}
 </div></body></html>"""
 
 
+# Windows 的 mimetypes 注册表缺少 .webp，站点图标等静态资源需要显式补齐
+_EXTRA_CONTENT_TYPES = {".webp": "image/webp"}
+
+
+def _content_type(path: Path) -> str:
+    """推断静态资源的 Content-Type，补齐系统 mimetypes 缺失的类型。"""
+    ext = Path(path).suffix.lower()
+    if ext in _EXTRA_CONTENT_TYPES:
+        return _EXTRA_CONTENT_TYPES[ext]
+    content_type, _ = mimetypes.guess_type(str(path))
+    if content_type is None:
+        content_type = "application/octet-stream"
+    if content_type.startswith("text/") or content_type in {"application/javascript", "application/json"}:
+        content_type += "; charset=utf-8"
+    return content_type
+
+
 def _docs_response(relative: str) -> Response:
     """提供仓库 docs 目录下的静态资源（复盘截图等），路径限定在 DOCS_DIR 内。"""
     root = config.DOCS_DIR.resolve()
@@ -145,11 +162,7 @@ def _docs_response(relative: str) -> Response:
         raise NotFoundError("资源不存在")
 
     data = candidate.read_bytes()
-    content_type, _ = mimetypes.guess_type(str(candidate))
-    if content_type is None:
-        content_type = "application/octet-stream"
-    if content_type.startswith("text/") or content_type in {"application/javascript", "application/json"}:
-        content_type += "; charset=utf-8"
+    content_type = _content_type(candidate)
     return Response(
         data,
         content_type=content_type,
@@ -177,11 +190,7 @@ def _static_response(path: str) -> Response:
         candidate = index
 
     data = candidate.read_bytes()
-    content_type, _ = mimetypes.guess_type(str(candidate))
-    if content_type is None:
-        content_type = "application/octet-stream"
-    if content_type.startswith("text/") or content_type in {"application/javascript", "application/json"}:
-        content_type += "; charset=utf-8"
+    content_type = _content_type(candidate)
     cache = "no-cache"
     if "/assets/" in str(candidate).replace("\\", "/"):
         cache = "public, max-age=31536000, immutable"
