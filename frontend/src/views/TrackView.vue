@@ -134,7 +134,7 @@ const searchText = ref('')
 const searchResults = ref([])
 const searching = ref(false)
 const page = ref(1)
-const pageSize = ref(12)
+const pageSize = ref(6)
 let searchTimer = 0
 let searchSeq = 0
 
@@ -218,6 +218,35 @@ async function runSearch() {
   } finally {
     if (seq === searchSeq) searching.value = false
   }
+}
+
+/* ============================================================
+   清单折叠：表格纵向占位很大，默认收起，把空间让给 K 线图
+   ============================================================ */
+const LIST_OPEN_KEY = 'xrt-track-list-open'
+
+function readListOpen() {
+  try {
+    return localStorage.getItem(LIST_OPEN_KEY) === '1'
+  } catch (error) {
+    return false
+  }
+}
+
+// 首次进入默认收起；用户手动展开后记住选择
+const listExpanded = ref(readListOpen())
+
+function setListExpanded(next) {
+  listExpanded.value = next
+  try {
+    localStorage.setItem(LIST_OPEN_KEY, next ? '1' : '0')
+  } catch (error) {
+    // 隐私模式等场景写入失败可忽略
+  }
+}
+
+function toggleList() {
+  setListExpanded(!listExpanded.value)
 }
 
 // 联网搜到的标的：点一下直接进跟踪清单
@@ -760,6 +789,21 @@ onMounted(async () => {
     </div>
 
     <PanelCard title="跟踪清单" subtitle="点击行查看 K 线与买卖计划；分组由你自己定义">
+      <template #titleExtra>
+        <button
+          class="tk-list-toggle"
+          type="button"
+          :aria-expanded="listExpanded"
+          :title="listExpanded ? '收起清单，把空间让给 K 线图' : '展开清单'"
+          @click="toggleList"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+          <span>{{ listExpanded ? '收起' : '展开' }}</span>
+          <b>{{ summary.total || 0 }}</b>
+        </button>
+      </template>
       <template #actions>
         <input
           v-model="addCode"
@@ -775,7 +819,7 @@ onMounted(async () => {
         </button>
       </template>
 
-      <div class="tk-groups">
+      <div v-if="listExpanded" class="tk-groups">
         <button class="tk-group-chip" :class="{ active: activeGroup === 'all' }" @click="activeGroup = 'all'">
           全部 <b>{{ summary.total || 0 }}</b>
         </button>
@@ -804,7 +848,7 @@ onMounted(async () => {
         </button>
       </div>
 
-      <div class="tk-search">
+      <div v-if="listExpanded" class="tk-search">
         <svg
           width="15"
           height="15"
@@ -828,7 +872,7 @@ onMounted(async () => {
         <button v-else-if="searchText" class="btn btn-ghost btn-xs" @click="searchText = ''">清除</button>
       </div>
 
-      <div v-if="showGroupManager" class="tk-group-manager">
+      <div v-if="listExpanded && showGroupManager" class="tk-group-manager">
         <p class="tk-group-hint">
           分组完全自定义（例如：核心持仓 / 观察池 / 待买 / 长线底仓）。新建后，在下方「买卖计划 → 分组」里给标的选组。
         </p>
@@ -854,7 +898,7 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="table-wrap">
+      <div v-if="listExpanded" class="table-wrap">
         <table class="data-table tk-table">
           <thead>
             <tr>
@@ -943,7 +987,7 @@ onMounted(async () => {
         </table>
       </div>
 
-      <div v-if="searchedItems.length" class="tk-pager">
+      <div v-if="listExpanded && searchedItems.length" class="tk-pager">
         <button
           class="btn btn-ghost btn-xs"
           :disabled="page <= 1"
@@ -973,15 +1017,15 @@ onMounted(async () => {
         <label class="tk-pager-size">
           每页
           <select v-model.number="pageSize" class="tk-input tk-input-sm">
+            <option :value="6">6</option>
             <option :value="12">12</option>
             <option :value="24">24</option>
-            <option :value="48">48</option>
           </select>
           条
         </label>
       </div>
 
-      <div v-if="searchText.trim().length >= 2" class="tk-external">
+      <div v-if="listExpanded && searchText.trim().length >= 2" class="tk-external">
         <p class="tk-external-title">
           联网搜索结果
           <span v-if="searching" class="dim">（搜索中…）</span>

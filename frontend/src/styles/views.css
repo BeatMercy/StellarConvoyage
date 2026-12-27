@@ -661,6 +661,46 @@
 /* ============================================================
    长期跟踪
    ============================================================ */
+/* 清单折叠开关：标题栏上直接展开 / 收起，默认收起 */
+.tk-list-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  height: 1.625rem;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  border: 0.0625rem solid var(--md-sys-color-outline);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color var(--transition),
+    background-color var(--transition),
+    border-color var(--transition);
+}
+.tk-list-toggle:hover {
+  color: var(--text);
+  border-color: var(--md-sys-color-primary);
+}
+.tk-list-toggle svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+  transition: transform var(--transition);
+}
+.tk-list-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.tk-list-toggle b {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--muted);
+}
 .tk-groups {
   display: flex;
   flex-wrap: wrap;
