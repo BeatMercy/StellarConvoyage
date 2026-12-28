@@ -16,6 +16,9 @@ const syncing = ref(false)
 const selected = ref('')
 const manualCode = ref('')
 const payload = ref(null)
+const forecast = ref(null)
+const draft = ref(null)
+const adopting = ref(false)
 const date = ref('')
 const loading = ref(false)
 const errorText = ref('')
@@ -72,6 +75,89 @@ const current = computed(() => {
     absorbLocked: Boolean(series.value.sdone?.[index]),
     peak: series.value.qhas?.[index] ? series.value.peak?.[index] ?? null : null,
     trough: series.value.shas?.[index] ? series.value.trough?.[index] ?? null : null,
+  }
+})
+
+// A 股剩余交易分钟：09:30-11:30 / 13:00-15:00 共 240 分钟
+function remainingMinutes(timeText) {
+  const text = String(timeText || '')
+  const hour = Number(text.slice(0, 2))
+  const minute = Number(text.slice(3, 5))
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return 240
+  const stamp = hour * 60 + minute
+  const morningOpen = 9 * 60 + 30
+  const morningClose = 11 * 60 + 30
+  const afternoonOpen = 13 * 60
+  const afternoonClose = 15 * 60
+  let elapsed
+  if (stamp <= morningOpen) elapsed = 0
+  else if (stamp <= morningClose) elapsed = stamp - morningOpen
+  else if (stamp < afternoonOpen) elapsed = morningClose - morningOpen
+  else if (stamp <= afternoonClose) elapsed = morningClose - morningOpen + (stamp - afternoonOpen)
+  else elapsed = 240
+  return Math.max(0, 240 - elapsed)
+}
+
+const PHASE_LABEL = {
+  above: '区间上方 · 等回落',
+  in: '区间内 · 买点已现',
+  below: '已跌穿 · 区间失守',
+  unknown: '数据不足',
+}
+
+// 买入区间锚定的做 T 预测：按重播所在分钟取当下口径
+const zone = computed(() => {
+  const data = forecast.value
+  if (!data) return null
+  const plan = data.plan || {}
+  const result = data.forecast || null
+  const levels = result?.levels || {}
+  if (!result || result.reason) {
+    return {
+      reason: result?.reason || '暂无预测',
+      plan,
+      hasPlan: Boolean(plan.buyLow || plan.buyHigh),
+    }
+  }
+  const index = Math.min(cursor.value, maxIndex.value)
+  const s = result.series || {}
+  const close = s.close?.[index] ?? null
+  const reachKeys = { buyHigh: 'reachHigh', buyLow: 'reachLow', addPrice: 'reachAdd' }
+  const etaKeys = { buyHigh: 'etaHigh', buyLow: 'etaLow', addPrice: 'etaAdd' }
+  const rows = []
+  const push = (key, label, value) => {
+    if (value === null || value === undefined) return
+    const touchIndex = result.firstTouch?.[key]
+    const touched = touchIndex !== null && touchIndex !== undefined && touchIndex <= index
+    rows.push({
+      key,
+      label,
+      price: value,
+      distPct: close ? ((value - close) / close) * 100 : null,
+      reach: s[reachKeys[key]]?.[index] ?? null,
+      eta: s[etaKeys[key]]?.[index] ?? null,
+      touched,
+      firstTouchTime: touched ? bars.value[touchIndex]?.time || null : null,
+    })
+  }
+  push('buyHigh', '区间上沿', levels.buyHigh)
+  push('buyLow', '区间下沿', levels.buyLow)
+  push('addPrice', '加仓深水价', levels.addPrice)
+  const phase = s.phase?.[index] ?? 'unknown'
+  return {
+    reason: null,
+    plan,
+    levels,
+    phase,
+    remaining: remainingMinutes(bars.value[index]?.time),
+    phaseLabel: PHASE_LABEL[phase] || PHASE_LABEL.unknown,
+    pull: s.pull?.[index] ?? null,
+    close,
+    tBuy: s.tBuy?.[index] ?? null,
+    tSell: s.tSell?.[index] ?? null,
+    netBp: s.netBp?.[index] ?? null,
+    invalid: Boolean(s.invalid?.[index]),
+    rows,
   }
 })
 
@@ -306,6 +392,66 @@ async function syncHistory() {
   }
 }
 
+async function loadDraft(code) {
+  const target = String(code || '').trim()
+  if (!target) {
+    draft.value = null
+    return
+  }
+  try {
+    draft.value = await api.get('/api/track/draft', { code: target })
+  } catch (error) {
+    draft.value = null
+  }
+}
+
+async function loadForecast(code, day) {
+  const target = String(code || '').trim()
+  if (!target) {
+    forecast.value = null
+    return
+  }
+  try {
+    const data = await api.get('/api/intraday/forecast', { code: target, date: day || '' })
+    forecast.value = data
+    // 没有买入区间时，把指标建议的区间一并取来，等用户拍板
+    if (String(data.forecast?.reason || '').includes('买入区间')) {
+      await loadDraft(target)
+    } else {
+      draft.value = null
+    }
+  } catch (error) {
+    forecast.value = null
+  }
+}
+
+// 采用指标建议的买入区间：明确写进买卖计划，之后分时预测才有锚
+async function adoptDraft() {
+  const plan = draft.value
+  if (!plan) return
+  const text = `采用指标建议的买入区间 ${plan.buyLow} ~ ${plan.buyHigh}？会写入买卖计划。`
+  if (!window.confirm(text)) return
+  adopting.value = true
+  try {
+    await api.post('/api/track/save', {
+      code: plan.code,
+      buy_low: plan.buyLow,
+      buy_high: plan.buyHigh,
+      add_price: plan.addPrice,
+      target1: plan.target1,
+      target2: plan.target2,
+      stop_price: plan.stop,
+      plan_position: plan.planPosition,
+    })
+    push('已写入建议买入区间', 'success')
+    await loadForecast(selected.value, date.value)
+  } catch (error) {
+    push(error.message, 'error')
+  } finally {
+    adopting.value = false
+  }
+}
+
 async function loadSeries(code) {
   const target = String(code || '').trim()
   if (!target) return
@@ -320,6 +466,7 @@ async function loadSeries(code) {
     // 日期倒序（最新在前），默认停在最新一天
     date.value = list.length ? list[0] : ''
     cursor.value = Math.max(0, (session.value?.bars?.length || 1) - 1)
+    await loadForecast(data.code, date.value)
   } catch (error) {
     payload.value = null
     errorText.value = error.message
@@ -341,6 +488,7 @@ function loadManual() {
 function onDateChange() {
   stop()
   cursor.value = Math.max(0, (bars.value.length || 1) - 1)
+  loadForecast(selected.value, date.value)
 }
 
 onMounted(async () => {
@@ -535,6 +683,7 @@ onBeforeUnmount(stop)
       <IntradayTChart
         :bars="bars"
         :result="result"
+        :forecast="forecast?.forecast || null"
         :cursor="cursor"
         :pre-close="preClose"
         height="33rem"
@@ -551,6 +700,8 @@ onBeforeUnmount(stop)
         <span><i class="ig-swatch" style="background: #909090"></i>灰区观察柱</span>
         <span><i class="ig-swatch" style="background: #4040ff"></i>低位确认柱</span>
         <span><i class="ig-swatch" style="background: #66cc44"></i>高位确认柱</span>
+        <span v-if="zone && !zone.reason"><i class="ig-swatch" style="background: var(--teal)"></i>买入区间</span>
+        <span v-if="zone && !zone.reason"><i class="ig-swatch ig-dashed"></i>可达走廊 / 卖价锚</span>
       </div>
 
       <div v-if="current" class="ig-now">
@@ -597,6 +748,107 @@ onBeforeUnmount(stop)
       <template #footer>
         <span>重播只推进到当前分钟，信号与目标价按已出现的分钟实时给出；纵轴按整日区间固定。</span>
         <span v-if="preClose > 0" class="mono">昨收 {{ preClose.toFixed(2) }}</span>
+      </template>
+    </PanelCard>
+
+    <PanelCard
+      title="买入区间锚定 · 做 T 价格预测"
+      subtitle="以买卖计划里的下一次买入区间为价格锚：触发档位、今日可达概率与扣费后净空间"
+    >
+      <template #actions>
+        <span v-if="zone && !zone.reason" class="chip teal">{{ zone.phaseLabel }}</span>
+        <span v-if="zone?.invalid" class="chip red">区间失守</span>
+      </template>
+
+      <p v-if="!zone" class="dim">加载预测…</p>
+
+      <div v-else-if="zone.reason" class="ig-zone-empty">
+        <p>{{ zone.reason }}</p>
+        <p class="dim">
+          在「长期跟踪」里给这只标的设定买入区间（买入上沿 / 买入下沿 / 加仓价），
+          分时做 T 的价格预测才有锚。
+        </p>
+        <div v-if="draft" class="ig-zone-suggest">
+          <div class="ig-zone-head">
+            <span>指标建议区间</span>
+            <strong class="mono">{{ price(draft.buyLow) }} ~ {{ price(draft.buyHigh) }}</strong>
+          </div>
+          <div class="ig-zone-meta">
+            <span>加仓深水价</span>
+            <b class="mono">{{ price(draft.addPrice) }}</b>
+          </div>
+          <div class="ig-zone-meta">
+            <span>目标一 / 目标二</span>
+            <b class="mono">{{ price(draft.target1) }} / {{ price(draft.target2) }}</b>
+          </div>
+          <div class="ig-zone-meta">
+            <span>止损</span>
+            <b class="mono">{{ price(draft.stop) }}</b>
+          </div>
+          <button class="btn btn-sm btn-primary" :disabled="adopting" @click="adoptDraft">
+            {{ adopting ? '写入中…' : '采用建议区间并保存' }}
+          </button>
+        </div>
+      </div>
+
+      <template v-else>
+        <div class="ig-zone-grid">
+          <div v-for="row in zone.rows" :key="row.key" class="ig-zone-card" :class="{ hit: row.touched }">
+            <div class="ig-zone-head">
+              <span>{{ row.label }}</span>
+              <strong class="mono">{{ price(row.price) }}</strong>
+            </div>
+            <div class="ig-zone-meta">
+              <span>距现价</span>
+              <b class="mono">{{ fmtSigned(row.distPct, 2, '%') }}</b>
+            </div>
+            <div class="ig-zone-meta">
+              <span>今日可达</span>
+              <b class="mono">{{ row.reach === null ? '—' : (row.reach * 100).toFixed(0) + '%' }}</b>
+            </div>
+            <div class="ig-zone-meta">
+              <span v-if="row.touched" class="ig-zone-hit">已触及 {{ row.firstTouchTime || '—' }}</span>
+              <span v-else class="dim">
+                {{
+                  row.eta === null
+                    ? '—'
+                    : row.eta > zone.remaining
+                      ? '今日难达'
+                      : '预计 ' + Math.round(row.eta) + ' 分钟'
+                }}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="ig-zone-decision">
+          <div>
+            <span>做 T 买价锚</span>
+            <strong class="mono">{{ price(zone.tBuy) }}</strong>
+          </div>
+          <div>
+            <span>做 T 卖价锚</span>
+            <strong class="mono">{{ price(zone.tSell) }}</strong>
+          </div>
+          <div>
+            <span>扣费后净空间</span>
+            <strong class="mono" :class="zone.netBp > 0 ? 'positive' : 'negative'">
+              {{ zone.netBp === null ? '—' : zone.netBp.toFixed(0) + ' bp' }}
+            </strong>
+          </div>
+          <div>
+            <span>回归压力</span>
+            <strong class="mono">
+              {{ zone.pull === null ? '—' : (zone.pull * 100).toFixed(0) + '%' }}
+            </strong>
+          </div>
+        </div>
+
+        <p class="ig-zone-note">
+          买价锚取自买入区间：区间上方等回落接上沿，区间内就现价接，跌穿后只在加仓深水价接。
+          卖价锚 = 区间上沿 + 区间宽度 × (0.5 + 0.5 × 回归压力)，再受目标一与当日可达走廊约束。
+          触及概率用布朗桥近似，剩余时间按 A 股 240 分钟交易时钟折算；净空间已扣双边费用与滑点 20bp。
+        </p>
       </template>
     </PanelCard>
 

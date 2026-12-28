@@ -392,7 +392,11 @@ def _summary(items: list[dict]) -> dict:
 
 
 def watchlist(db: Database) -> dict:
-    """分时页签下拉用的轻量清单：只取代码 / 名称 / 市场，不跑指标。"""
+    """分时页签下拉用的清单：代码 / 名称 / 市场 + 买卖计划（不跑指标）。
+
+    带上计划是为了让分时做 T 的价格预测能锚定「下次的买入区间」，
+    前端拿到后可以直接在分时图上把买入区画出来。
+    """
     items = [
         {
             "code": item["code"],
@@ -400,10 +404,22 @@ def watchlist(db: Database) -> dict:
             "market": item.get("market"),
             "board": item.get("board"),
             "currency": item.get("currency"),
+            "plan": _plan_payload(item),
         }
         for item in db.track_items()
     ]
     return {"items": items}
+
+
+def plan_for(db: Database, raw_code: str) -> dict:
+    """单只标的的买卖计划：分时价格预测用它锚定买入区间。"""
+    code = klines.normalize(raw_code)["code"]
+    item = db.track_item(code)
+    if not item:
+        return {}
+    payload = _plan_payload(item)
+    payload["status"] = item.get("status")
+    return payload
 
 def list_payload(db: Database) -> dict:
     groups = db.track_groups()

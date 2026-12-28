@@ -9,12 +9,20 @@ function sliceToCursor(array, end, gate) {
 }
 
 /**
- * @param {{bars: Array, result: object|null, cursor: number, preClose: number}} input
+ * @param {{bars: Array, result: object|null, cursor: number, preClose: number, forecast?: object|null}} input
  */
-export function buildIntradayOption({ bars = [], result = null, cursor = 0, preClose = 0 } = {}) {
+export function buildIntradayOption({
+  bars = [],
+  result = null,
+  cursor = 0,
+  preClose = 0,
+  forecast = null,
+} = {}) {
   if (!bars.length) return {}
 
   const series = result?.series || {}
+  const fseries = forecast?.series || {}
+  const levels = forecast?.levels || {}
   const end = Math.max(0, Math.min(bars.length - 1, Number(cursor) || 0))
   const times = bars.map((bar) => bar.time)
 
@@ -39,6 +47,17 @@ export function buildIntradayOption({ bars = [], result = null, cursor = 0, preC
     if (series.shas?.[index]) track(value)
   })
   if (preClose > 0) track(preClose)
+  // 买入区间参与纵轴，否则会画到图外看不见；
+  // 加仓深水价离当日区间太远时会把走势压扁，就不画这条线了
+  const dayLow = low
+  const dayHigh = high
+  const zoneLow = levels.buyLow
+  const zoneHigh = levels.buyHigh
+  if (zoneLow) track(zoneLow)
+  if (zoneHigh) track(zoneHigh)
+  const addPrice = levels.addPrice
+  const addVisible = Boolean(addPrice && addPrice >= dayLow && addPrice <= dayHigh)
+  if (addVisible) track(addPrice)
   const bounds = Number.isFinite(low) && Number.isFinite(high)
     ? { min: low - Math.max((high - low) * 0.08, high * 0.001), max: high + Math.max((high - low) * 0.08, high * 0.001) }
     : {}
@@ -51,6 +70,9 @@ export function buildIntradayOption({ bars = [], result = null, cursor = 0, preC
   const exitData = sliceToCursor(series.sent, end, series.shas)
   const volumeData = sliceToCursor(series.volume, end)
   const txData = sliceToCursor(series.tx, end)
+  const bandUpperData = sliceToCursor(fseries.bandUpper, end)
+  const bandLowerData = sliceToCursor(fseries.bandLower, end)
+  const tSellData = sliceToCursor(fseries.tSell, end)
   const lowZone = sliceToCursor(series.lw, end).map((value) => (value ? 8 : null))
   const highZoneBase = sliceToCursor(series.hw, end).map((value) => (value ? 92 : null))
   const highZone = sliceToCursor(series.hw, end).map((value) => (value ? 8 : null))
@@ -70,6 +92,37 @@ export function buildIntradayOption({ bars = [], result = null, cursor = 0, preC
     .map((item) => ({ value: [item.index, item.price], touch: item }))
   const buyTexts = buyMarks.map((item) => ({ value: [item.value[0], 21] }))
   const sellTexts = sellMarks.map((item) => ({ value: [item.value[0], 84] }))
+
+  // 昨收与加仓深水价：计划价，标在图上做参照
+  const priceMarkLines = []
+  if (preClose > 0) {
+    priceMarkLines.push({
+      yAxis: preClose,
+      lineStyle: { color: COLORS.dim, type: 'dashed', width: 1 },
+      label: {
+        show: true,
+        position: 'insideEndTop',
+        formatter: `昨收 ${preClose.toFixed(2)}`,
+        color: COLORS.dim,
+        fontSize: px(11),
+        fontFamily: MONO,
+      },
+    })
+  }
+  if (addVisible) {
+    priceMarkLines.push({
+      yAxis: addPrice,
+      lineStyle: { color: COLORS.cyan, type: 'dashed', width: 1 },
+      label: {
+        show: true,
+        position: 'insideEndBottom',
+        formatter: `加仓 ${levels.addPrice.toFixed(2)}`,
+        color: COLORS.cyan,
+        fontSize: px(11),
+        fontFamily: MONO,
+      },
+    })
+  }
 
   const labelInterval = Math.max(1, Math.ceil(bars.length / 8))
   const buyColor = COLORS.signalBuy
@@ -110,6 +163,12 @@ export function buildIntradayOption({ bars = [], result = null, cursor = 0, preC
           row('吸（当前预测）', series.shas?.[index] ? num(series.sshow?.[index]) : '—', buyColor) +
           row('买基准', series.qhas?.[index] ? num(series.qent?.[index]) : '—') +
           row('逃基准', series.shas?.[index] ? num(series.sent?.[index]) : '—') +
+          (zoneHigh ? row('买入区间', `${num(zoneLow)} ~ ${num(zoneHigh)}`, COLORS.teal) : '') +
+          (fseries.tBuy?.[index] ? row('做T买价锚', num(fseries.tBuy[index]), COLORS.teal) : '') +
+          (fseries.tSell?.[index] ? row('做T卖价锚', num(fseries.tSell[index]), COLORS.violet) : '') +
+          (fseries.netBp?.[index] != null
+            ? row('扣费后净空间', `${num(fseries.netBp[index], 0)} bp`, COLORS.violet)
+            : '') +
           row('成交量', `${((bar.volume || 0) / 100).toFixed(0)} 手`)
         )
       },
@@ -177,21 +236,28 @@ export function buildIntradayOption({ bars = [], result = null, cursor = 0, preC
         showSymbol: false,
         lineStyle: { width: px(2), color: COLORS.primary },
         itemStyle: { color: COLORS.primary },
-        markLine:
-          preClose > 0
+        markLine: priceMarkLines.length
+          ? { silent: true, symbol: 'none', data: priceMarkLines }
+          : undefined,
+        markArea:
+          zoneHigh && zoneLow
             ? {
                 silent: true,
-                symbol: 'none',
-                lineStyle: { color: COLORS.dim, type: 'dashed', width: 1 },
+                itemStyle: { color: COLORS.teal, opacity: 0.14 },
                 label: {
                   show: true,
-                  position: 'insideEndTop',
-                  formatter: `昨收 ${preClose.toFixed(2)}`,
-                  color: COLORS.dim,
+                  position: 'insideTopLeft',
+                  formatter: '买入区间',
+                  color: COLORS.teal,
                   fontSize: px(11),
                   fontFamily: MONO,
                 },
-                data: [{ yAxis: preClose }],
+                data: [
+                  [
+                    { xAxis: 0, yAxis: zoneLow },
+                    { xAxis: times.length - 1, yAxis: zoneHigh },
+                  ],
+                ],
               }
             : undefined,
       },
@@ -202,6 +268,42 @@ export function buildIntradayOption({ bars = [], result = null, cursor = 0, preC
         showSymbol: false,
         lineStyle: { width: px(1.5), color: COLORS.amber },
         itemStyle: { color: COLORS.amber },
+      },
+      {
+        name: '可达上沿',
+        type: 'line',
+        data: bandUpperData,
+        showSymbol: false,
+        connectNulls: false,
+        lineStyle: { width: 1, type: 'dotted', color: COLORS.dim, opacity: 0.6 },
+        itemStyle: { color: COLORS.dim },
+        tooltip: { show: false },
+      },
+      {
+        name: '可达下沿',
+        type: 'line',
+        data: bandLowerData,
+        showSymbol: false,
+        connectNulls: false,
+        lineStyle: { width: 1, type: 'dotted', color: COLORS.dim, opacity: 0.6 },
+        itemStyle: { color: COLORS.dim },
+        tooltip: { show: false },
+      },
+      {
+        name: '做T卖锚',
+        type: 'line',
+        data: tSellData,
+        showSymbol: false,
+        connectNulls: false,
+        lineStyle: { width: px(1.5), type: 'dashed', color: COLORS.violet },
+        itemStyle: { color: COLORS.violet },
+        endLabel: {
+          show: true,
+          formatter: (params) => `卖锚 ${Number(params.value).toFixed(2)}`,
+          color: COLORS.violet,
+          fontSize: px(12),
+          fontFamily: MONO,
+        },
       },
       {
         name: '卖',

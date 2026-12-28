@@ -26,7 +26,7 @@ from ..data import intraday, stocks
 from ..data.status import coverage_summary, data_mode, series_status
 from ..data.sync import SyncService, latest_runs
 from ..db import Database
-from ..engine import valuation, watermark
+from ..engine import valuation, watermark, zone_forecast
 from ..engine.valuation import Assumptions
 from ..services import backtest, lessons, market, track
 from ..utils.common import now_iso, today_iso
@@ -702,6 +702,47 @@ def create_router(context: AppContext) -> Router:
             raise ValidationError("缺少 code 参数")
         return intraday.fetch_series(code, request.q_int("days", 5, 1, 5), db=db)
 
+    def intraday_forecast(request: Request) -> dict:
+        """买入区间锚定的分时做 T 价格预测。
+
+        把买卖计划里的「下一次买入区间」当成价格锚，给出三档触发价、
+        今日触及概率与预计时点，以及扣费后的做 T 净空间。
+        """
+        code = (request.q("code") or "").strip()
+        if not code:
+            raise ValidationError("缺少 code 参数")
+        day = (request.q("date") or "").strip()
+        days = request.q_int("days", 5, 1, 5)
+        plan = track.plan_for(db, code)
+        payload = intraday.fetch_series(code, days, db=db)
+        session = None
+        for item in payload.get("sessions") or []:
+            if not day or item.get("date") == day:
+                session = item
+                break
+        if session is None:
+            return {
+                "code": code,
+                "date": day,
+                "plan": plan,
+                "forecast": None,
+                "reason": "没有这一天的分时数据",
+            }
+        forecast = zone_forecast.compute_zone_forecast(session.get("bars") or [], plan)
+        return {
+            "code": code,
+            "date": session.get("date"),
+            "preClose": session.get("preClose"),
+            "plan": plan,
+            "forecast": {
+                "reason": forecast.get("reason"),
+                "levels": forecast.get("plan"),
+                "series": forecast.get("series"),
+                "firstTouch": forecast.get("firstTouch"),
+                "summary": forecast.get("summary"),
+            },
+        }
+
     def intraday_sync(request: Request) -> dict:
         """把在线源最近几天的分时落库，累积出可回看的历史。"""
         payload = request.json or {}
@@ -862,6 +903,7 @@ def create_router(context: AppContext) -> Router:
     router.get("/api/intraday/watchlist", intraday_watchlist)
     router.get("/api/intraday/series", intraday_series)
     router.get("/api/intraday/history", intraday_history)
+    router.get("/api/intraday/forecast", intraday_forecast)
     router.post("/api/intraday/sync", intraday_sync)
 
     router.get("/api/track/list", track_list)
