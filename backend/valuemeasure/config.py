@@ -82,6 +82,12 @@ FRED_TIMEOUT = _env_float("VMS_FRED_TIMEOUT", 8.0)
 HTTP_TIMEOUT = _env_float("VMS_HTTP_TIMEOUT", 25.0)
 USER_AGENT = "StellarConvoyage/1.0 (+local macro valuation dashboard)"
 
+# K 线长期归档：与 SQLite 并列的独立档案库（按标的 + 年份落 CSV）
+KLINE_ARCHIVE_ENABLED = _env_bool("VMS_KLINE_ARCHIVE", True)
+KLINE_ARCHIVE_DIR = Path(os.environ.get("VMS_KLINE_DIR", str(DATA_DIR / "klines")))
+# 归档改写窗口：同一日期只有落在最近 N 根内才允许被刷新，更早历史保持首次落库值
+KLINE_ARCHIVE_REVISION_WINDOW = max(0, _env_int("VMS_KLINE_ARCHIVE_REVISION", 120))
+
 # 演示种子数据锚点年份：DB 为空时自动生成，保证离线可用
 SEED_ENABLED = _env_bool("VMS_SEED", True)
 SEED_START_DATE = os.environ.get("VMS_SEED_START", "2018-01-01")
@@ -368,6 +374,55 @@ TRACK_S1_THRESHOLD = 7               # S1 打分门槛（8 严格 / 7 标准 / 6
 TRACK_S2_MAX_GAP = 25                # 两次 S1 的最大间隔（交易日）
 TRACK_BUY_WINDOW = 30                # 买点后多少日内允许触发减仓
 TRACK_KLINE_LIMIT = 520              # 每只标的保留的日线根数
+
+
+# --------------------------------------------------------------------------- #
+# 选股（全市场筛选）
+# --------------------------------------------------------------------------- #
+
+# 候选池范围：沪深主板 + 创业板 + 科创板（不含北交所）
+SCREENER_BOARDS = ("沪主板", "深主板", "创业板", "科创板")
+# 候选池规模：按当日成交额降序取前 N 只，保证流动性与信号质量
+SCREENER_CANDIDATE_LIMIT = max(10, _env_int("VMS_SCREENER_CANDIDATES", 100))
+# 候选股单日成交额门槛（元）：低于该值不进候选池
+SCREENER_MIN_AMOUNT = _env_float("VMS_SCREENER_MIN_AMOUNT", 3.0e8)
+# 抓取候选股日线的根数：长期趋势用到 MA120，需要留足余量
+SCREENER_KLINE_LIMIT = max(150, min(520, _env_int("VMS_SCREENER_KLINE_LIMIT", 300)))
+# 右侧信号：短期趋势与长期趋势的接近带宽（1% = 0.01）
+SCREENER_RIGHT_BAND = _env_float("VMS_SCREENER_RIGHT_BAND", 0.01)
+# 右侧信号：金叉后仍算「右侧」的交易日窗口
+SCREENER_CROSS_WINDOW = max(3, min(120, _env_int("VMS_SCREENER_CROSS_WINDOW", 30)))
+# 右侧选股是否要求市场整体走强（流通市值加权全市场涨跌幅 > 0）
+SCREENER_REQUIRE_UP_MARKET = _env_bool("VMS_SCREENER_REQUIRE_UP_MARKET", True)
+# 买点选股：买点信号的回看窗口（交易日）
+SCREENER_BUY_LOOKBACK = max(3, min(60, _env_int("VMS_SCREENER_BUY_LOOKBACK", 10)))
+# ROI 选股门槛：ROE 下限（%）、ROIC 下限（%）、经营现金流需连续为正的报告期数
+SCREENER_ROE_MIN = _env_float("VMS_SCREENER_ROE_MIN", 10.0)
+SCREENER_ROIC_MIN = _env_float("VMS_SCREENER_ROIC_MIN", 0.0)
+SCREENER_CASHFLOW_PERIODS = max(1, min(6, _env_int("VMS_SCREENER_CASHFLOW_PERIODS", 3)))
+# 每日 0AMV 同步完成后是否自动跑一遍右侧选股
+SCREENER_AUTO_RIGHT_SIDE = _env_bool("VMS_SCREENER_AUTO", True)
+# 选股阶段的并发抓取线程数（行情源对高频请求会限流，默认压到 4）
+SCREENER_WORKERS = max(1, min(16, _env_int("VMS_SCREENER_WORKERS", 4)))
+# 每个请求发起前的间隔（秒）：错开并发，避免被行情源限流
+SCREENER_REQUEST_PAUSE = _env_float("VMS_SCREENER_REQUEST_PAUSE", 0.12)
+# 单只日线的抓取超时（秒）：行情源不可用时要快速失败，不拖住整轮选股
+SCREENER_FETCH_TIMEOUT = _env_float("VMS_SCREENER_FETCH_TIMEOUT", 6.0)
+# 连续失败多少只就判定行情源整体不可用，放弃本轮剩余抓取（走本地缓存）
+SCREENER_FAIL_THRESHOLD = max(3, _env_int("VMS_SCREENER_FAIL_THRESHOLD", 8))
+
+# ---------------------------------------------------------------------------
+# DCBP 底部反转选股：成分股范围、是否要求底背离、每日自动执行时间
+# ---------------------------------------------------------------------------
+# 候选池取中证500 + 中证1000 成分股（新浪指数最新成份页），不做成交额截断
+SCREENER_DCBP_INDICES = ("000905", "000852")
+SCREENER_DCBP_INDEX_LABELS = {"000905": "中证500", "000852": "中证1000"}
+# 各指数的成分数量：只用于「抓到的名单是否完整」的告警，不参与筛选
+SCREENER_DCBP_INDEX_SIZES = {"000905": 500, "000852": 1000}
+# 是否要求底背离：True = 0 轴下方拐头 + 底背离（与页面默认一致），False = 只看 0 轴下方拐头
+SCREENER_DCBP_REQUIRE_DIV = _env_bool("VMS_SCREENER_DCBP_DIV", True)
+# 成分股名单缓存时长（小时）：成分调整频率低，默认缓存一周
+SCREENER_DCBP_CONS_TTL_HOURS = max(1, _env_int("VMS_SCREENER_DCBP_CONS_TTL", 168))
 
 
 # --------------------------------------------------------------------------- #

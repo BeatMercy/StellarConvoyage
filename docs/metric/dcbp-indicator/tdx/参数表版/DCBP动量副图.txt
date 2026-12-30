@@ -1,0 +1,26 @@
+{DCBP 动量底部反转 · 副图 · 参数表版（重建版，非官方公式）}
+{使用前必须先在公式编辑器的「参数」页建好下列参数，名称必须一致：}
+{  N   最小1  最大60  缺省5   动量窗口}
+{  M   最小1  最大20  缺省3   EMA 平滑}
+{  TH  最小0  最大1   缺省0   拐头阈值}
+{  LK  最小5  最大60  缺省20  背离回溯}
+{  DIV 最小0  最大1   缺省1   1=要求底背离，0=不要求}
+{参数页为空时直接粘贴会报「未知字符串 N」，请先用「非参数表版」}
+{配色取自星融通暗色主题：紫 CDB8FF / 珊瑚红 FF7A85 / 琥珀 FCB762 / 灰 8991A0}
+
+DIFF:=C-REF(C,1);
+UP:=SUM(IF(DIFF>0,DIFF,0),N);
+DN:=SUM(IF(DIFF<0,-DIFF,0),N);
+RAW:=(UP-DN)/(UP+DN);
+DC:EMA(RAW,M),COLORFFB8CD,LINETHICK2;
+零轴:0,COLORA09189,DOTLINE;
+
+LOWCONF:=REF(DC,1)<=REF(DC,2) AND REF(DC,1)<DC AND REF(DC,1)<0;
+PL:=REF(BARSLAST(LOWCONF),1);
+DIVOK:=COUNT(LOWCONF,LK+1)>=2 AND PL<=LK-1
+      AND REF(DC,PL+2)<REF(DC,1)
+      AND LLV(L,4)<REF(LLV(L,5),PL);
+SIG0:=LOWCONF AND DC<0 AND DC>REF(DC,1)+TH;
+XG:=SIG0 AND (DIV=0 OR DIVOK);
+STICKLINE(XG,0,REF(DC,1),2,0),COLOR857AFF;
+DRAWTEXT(XG,REF(DC,1)-0.08,'★'),COLOR62B7FC;

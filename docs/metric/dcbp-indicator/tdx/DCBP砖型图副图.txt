@@ -1,0 +1,57 @@
+{DCBP 动量 × 砖型图（新砖型图版）· 副图合版（DCBP 为依据截图反推的重建版，非官方公式）}
+{砖型图部分原样保留：青色达标柱 COLOREDDB00 / 红柱 COLORRED / 绿柱 COLOR00FF00 不改动}
+{新增：DC 动量线（映射到 0~100，50 即 0 轴）+ 底部反转星标 ★}
+{默认参数：N=5 动量窗口 / M=3 EMA平滑 / TH=0 拐头阈值 / LK=20 背离回溯 / DIV=1 要求底背离}
+N:=5;
+M:=3;
+TH:=0;
+LK:=20;
+DIV:=1;
+
+{================ 砖型图（原样） ================}
+VAR1A:=(HHV(HIGH,4)-CLOSE)/(HHV(HIGH,4)-LLV(LOW,4))*100-90;
+VAR2A:=SMA(VAR1A,4,1)+100;
+VAR3A:=(CLOSE-LLV(LOW,4))/(HHV(HIGH,4)-LLV(LOW,4))*100;
+VAR4A:=SMA(VAR3A,6,1);
+VAR5A:=SMA(VAR4A,6,1)+100;
+VAR6A:=VAR5A-VAR2A;
+砖型图:=IF(VAR6A>4,VAR6A-4,0),COLORRED;
+
+AA:=(REF(砖型图,1)<砖型图);
+BB:=REF(砖型图,1)>砖型图;
+CC:=REF(AA,1)=0 &&(AA=1);
+XG:=CC>0;
+
+今天红柱:=砖型图 > REF(砖型图,1);
+昨天绿柱:=REF(砖型图,1) < REF(砖型图,2);
+红柱高度:=砖型图 - REF(砖型图,1);
+绿柱高度:=REF(砖型图,2) - REF(砖型图,1);
+高度达标:=红柱高度 >= 绿柱高度 * 2 / 3;
+
+STICKLINE(今天红柱 AND 昨天绿柱 AND 高度达标, 砖型图,REF(砖型图,1),3,0),COLOREDDB00;
+STICKLINE(今天红柱 AND NOT (昨天绿柱 AND 高度达标), 砖型图,REF(砖型图,1),3,0),COLORRED;
+STICKLINE(NOT (今天红柱), 砖型图,REF(砖型图,1),3,0),COLOR00FF00;
+红持绿空:=0,COLORGREEN;
+
+{================ DCBP 动量（新增） ================}
+DIFF:=C-REF(C,1);
+UP:=SUM(IF(DIFF>0,DIFF,0),N);
+DN:=SUM(IF(DIFF<0,-DIFF,0),N);
+RAW:=(UP-DN)/(UP+DN);
+DC:=EMA(RAW,M);
+{DC 在 [-1,1]，映射到 0~100：50 = 0 轴}
+DC01:=(DC+1)*50;
+DC线:DC01,COLORFFB8CD,LINETHICK1;
+DC零轴:50,COLORA09189,DOTLINE;
+
+{昨日是 0 轴下方的动量局部低点，今日拐头向上}
+LOWCONF:=REF(DC,1)<=REF(DC,2) AND REF(DC,1)<DC AND REF(DC,1)<0;
+PL:=REF(BARSLAST(LOWCONF),1);
+{底背离：LK 根内存在上一个动量低点，动量低点抬高且股价低点走低}
+DIVOK:=COUNT(LOWCONF,LK+1)>=2 AND PL<=LK-1
+      AND REF(DC,PL+2)<REF(DC,1)
+      AND LLV(L,4)<REF(LLV(L,5),PL);
+SIG0:=LOWCONF AND DC<0 AND DC>REF(DC,1)+TH;
+DB:=SIG0 AND (DIV=0 OR DIVOK);
+{反转确认日：在 DC 线下方打星}
+DRAWTEXT(DB,DC01-8,'★'),COLOR62B7FC;

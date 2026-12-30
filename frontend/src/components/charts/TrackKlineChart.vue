@@ -13,6 +13,10 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
   // Flux Prism 光场：加载等待 + 数据就绪后的完整生成揭示
   flux: { type: Boolean, default: true },
+  // 副图指标：dcbp = DCBP 动量底部反转（DC 曲线 + 红柱），kdj = 原 J 线
+  subChart: { type: String, default: 'dcbp' },
+  // DCBP 选项：是否要求底背离（关掉后只保留 0 轴下方拐头）
+  requireDiv: { type: Boolean, default: true },
 })
 
 // 价格标记：可见范围最高 / 最低价 + 最近 30 个交易日最高 / 最低位
@@ -83,6 +87,12 @@ const option = computed(() => {
   const base = bars.map((bar) => bar.base)
   const trend = bars.map((bar) => bar.trend)
   const jLine = bars.map((bar) => bar.j)
+  const isDcbp = props.subChart === 'dcbp'
+  const dcLine = bars.map((bar) => bar.dc ?? null)
+  // 「要求底背离」开关：开 → dcbpDiv，关 → dcbpAll（旧数据回退到 dcbp）
+  const hasDcbpSignal = (bar) => Boolean(props.requireDiv ? (bar.dcbpDiv ?? bar.dcbp) : (bar.dcbpAll ?? bar.dcbp))
+  // 红柱：信号日画 0 → DC[拐头前低点]，非信号日为 null
+  const dcBars = bars.map((bar, index) => (hasDcbpSignal(bar) ? (index > 0 ? bars[index - 1].dc : bar.dc) ?? null : null))
 
   const labelInterval = Math.max(1, Math.ceil(bars.length / 8))
 
@@ -97,7 +107,7 @@ const option = computed(() => {
       itemHeight: px(4),
       itemGap: px(14),
       textStyle: { color: COLORS.muted, fontSize: px(13) },
-      data: ['BBI', '短期底部', '长期趋势', 'J'],
+      data: isDcbp ? ['BBI', '短期底部', '长期趋势', 'DC', 'DCBP 红柱'] : ['BBI', '短期底部', '长期趋势', 'J'],
     },
     tooltip: {
       ...tooltipBase,
@@ -115,6 +125,7 @@ const option = computed(() => {
         const flags = Object.entries(bar.flags || {})
           .filter(([, value]) => value)
           .map(([key]) => SIGNAL_LABELS[key] || key)
+        if (isDcbp && hasDcbpSignal(bar)) flags.push('DCBP 底部反转红柱')
         return (
           `<div style="font-family:${MONO};color:${COLORS.dim};font-size:${px(12)}px;margin-bottom:${px(6)}px">${bar.date}</div>` +
           row('开', bar.open) +
@@ -122,7 +133,7 @@ const option = computed(() => {
           row('低', bar.low) +
           row('收', bar.close) +
           row('当日', `${Number(change) >= 0 ? '+' : ''}${change}%`, Number(change) >= 0 ? UP : DOWN) +
-          row('J', bar.j ?? '—', COLORS.violet) +
+          (isDcbp ? row('DC', bar.dc ?? '—', COLORS.violet) : row('J', bar.j ?? '—', COLORS.violet)) +
           row('BBI / 底部', `${bar.bbi ?? '—'} / ${bar.base ?? '—'}`, COLORS.blue) +
           (flags.length
             ? `<div style="margin-top:${px(6)}px;color:${COLORS.amber};font-size:${px(12)}px">${flags.join(' · ')}</div>`
@@ -172,7 +183,7 @@ const option = computed(() => {
       },
       {
         gridIndex: 1,
-        scale: true,
+        ...(isDcbp ? { min: -1, max: 1, interval: 0.5 } : { scale: true }),
         axisLine: { show: false },
         axisTick: { show: false },
         axisLabel: { color: COLORS.dim, fontSize: px(12), fontFamily: MONO },
@@ -223,23 +234,55 @@ const option = computed(() => {
         itemStyle: { color: COLORS.amber },
         z: 2,
       },
-      {
-        name: 'J',
-        type: 'line',
-        xAxisIndex: 1,
-        yAxisIndex: 1,
-        data: jLine,
-        symbol: 'none',
-        lineStyle: { width: px(1.3), color: COLORS.violet },
-        itemStyle: { color: COLORS.violet },
-        markLine: {
-          symbol: 'none',
-          silent: true,
-          lineStyle: { color: COLORS.axis, width: 1, type: 'dashed' },
-          label: { show: false },
-          data: [{ yAxis: 0 }, { yAxis: 90 }],
-        },
-      },
+      ...(isDcbp
+        ? [
+            {
+              name: 'DC',
+              type: 'line',
+              xAxisIndex: 1,
+              yAxisIndex: 1,
+              data: dcLine,
+              symbol: 'none',
+              lineStyle: { width: px(1.4), color: COLORS.violet },
+              itemStyle: { color: COLORS.violet },
+              markLine: {
+                symbol: 'none',
+                silent: true,
+                lineStyle: { color: COLORS.axis, width: 1, type: 'dashed' },
+                label: { show: false },
+                data: [{ yAxis: 0 }],
+              },
+            },
+            {
+              name: 'DCBP 红柱',
+              type: 'bar',
+              xAxisIndex: 1,
+              yAxisIndex: 1,
+              data: dcBars,
+              barWidth: px(7),
+              itemStyle: { color: UP },
+              z: 2,
+            },
+          ]
+        : [
+            {
+              name: 'J',
+              type: 'line',
+              xAxisIndex: 1,
+              yAxisIndex: 1,
+              data: jLine,
+              symbol: 'none',
+              lineStyle: { width: px(1.3), color: COLORS.violet },
+              itemStyle: { color: COLORS.violet },
+              markLine: {
+                symbol: 'none',
+                silent: true,
+                lineStyle: { color: COLORS.axis, width: 1, type: 'dashed' },
+                label: { show: false },
+                data: [{ yAxis: 0 }, { yAxis: 90 }],
+              },
+            },
+          ]),
     ],
   }
 })

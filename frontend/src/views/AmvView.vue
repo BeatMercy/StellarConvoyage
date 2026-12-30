@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 
 import { api } from '../api/client'
 import { useSnapshot } from '../composables/useSnapshot'
+import { useSync } from '../composables/useSync'
 import { useToast } from '../composables/useToast'
 import { useTabSlide } from '../composables/useTabSlide'
 import SlideTransition from '../components/SlideTransition.vue'
@@ -10,11 +11,13 @@ import { fmtNumber, fmtSigned } from '../utils/format'
 
 import KpiCard from '../components/KpiCard.vue'
 import PanelCard from '../components/PanelCard.vue'
+import ScreenerPanel from '../components/ScreenerPanel.vue'
 import SourceBadge from '../components/SourceBadge.vue'
 import AmvKlineChart from '../components/charts/AmvKlineChart.vue'
 
 const { push } = useToast()
-const { state } = useSnapshot()
+const { state, refresh: refreshSnapshot } = useSnapshot()
+const { state: syncState, triggerSeries } = useSync()
 
 const origin = window.location.origin
 const sources = ref([])
@@ -107,6 +110,34 @@ async function loadKline() {
   } finally {
     loading.value = false
   }
+}
+
+async function syncAmv() {
+  await triggerSeries(['AMV'], {
+    label: '0AMV 同步',
+    onDone: async (run) => {
+      await refreshSnapshot(true)
+      await loadSources()
+      await loadKline()
+      const detail = run?.detail || {}
+      const skipped = (detail.skipped || []).find((item) => String(item).startsWith('0AMV'))
+      if (skipped) {
+        push(skipped + '（右侧选股已后台刷新）', 'info', 8000)
+        return
+      }
+      const failed = (detail.errors || [])[0]
+      const ok = run.status === 'success' || run.status === 'partial'
+      if (failed) {
+        push(failed, 'error', 8000)
+        return
+      }
+      push(
+        (run.message || (ok ? '0AMV 同步完成' : '0AMV 同步失败')) + '（右侧选股已在后台更新）',
+        ok ? 'success' : 'error',
+        6000,
+      )
+    },
+  })
 }
 
 async function switchSource(id) {
@@ -204,6 +235,9 @@ watch(
       :subtitle="sourceMeta?.description || '活跃市值日线 · 含涨跌幅与日内振幅'"
     >
       <template #actions>
+        <button class="btn btn-primary btn-sm" :disabled="syncState.running" @click="syncAmv">
+          <span v-if="syncState.running" class="btn-spin"></span>{{ syncState.running ? '同步中…' : '同步 0AMV' }}
+        </button>
         <div class="segmented">
           <button
             v-for="item in sources"
@@ -237,6 +271,13 @@ watch(
         </span>
         <span>日 K：开 / 高 / 低 / 收；下方为当日涨跌幅 · 滚轮缩放 · 拖拽平移</span>
       </template>
+    </PanelCard>
+
+    <PanelCard
+      title="右侧选股"
+      subtitle="每日随 0AMV 同步产出：短期趋势已上穿长期趋势，或差距 ≤ 1%"
+    >
+      <ScreenerPanel kind="right-side" />
     </PanelCard>
 
     <div class="grid-12">

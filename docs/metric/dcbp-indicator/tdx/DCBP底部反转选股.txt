@@ -1,0 +1,21 @@
+{DCBP 底部反转 · 选股公式（依据截图反推的重建版，非官方公式）}
+{直接粘贴即可用：默认参数写在下面五行里，改数字就行}
+{  N=5  M=3  TH=0  LK=20  DIV=1（DIV=0 表示不要求底背离）}
+N:=5;
+M:=3;
+TH:=0;
+LK:=20;
+DIV:=1;
+
+DIFF:=C-REF(C,1);
+UP:=SUM(IF(DIFF>0,DIFF,0),N);
+DN:=SUM(IF(DIFF<0,-DIFF,0),N);
+RAW:=(UP-DN)/(UP+DN);
+DC:=EMA(RAW,M);
+LOWCONF:=REF(DC,1)<=REF(DC,2) AND REF(DC,1)<DC AND REF(DC,1)<0;
+PL:=REF(BARSLAST(LOWCONF),1);
+DIVOK:=COUNT(LOWCONF,LK+1)>=2 AND PL<=LK-1
+      AND REF(DC,PL+2)<REF(DC,1)
+      AND LLV(L,4)<REF(LLV(L,5),PL);
+SIG0:=LOWCONF AND DC<0 AND DC>REF(DC,1)+TH;
+XG:SIG0 AND (DIV=0 OR DIVOK);

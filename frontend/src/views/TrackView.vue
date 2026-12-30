@@ -11,6 +11,7 @@ import { circleReveal, revealOrigin, setRevealOrigin } from '../directives/motio
 import KpiCard from '../components/KpiCard.vue'
 import LessonsTipsCarousel from '../components/LessonsTipsCarousel.vue'
 import PanelCard from '../components/PanelCard.vue'
+import ScreenerPanel from '../components/ScreenerPanel.vue'
 import TrackDarkpoolChart from '../components/charts/TrackDarkpoolChart.vue'
 import TrackKlineChart from '../components/charts/TrackKlineChart.vue'
 import TrackPerpChart from '../components/charts/TrackPerpChart.vue'
@@ -23,6 +24,8 @@ const router = useRouter()
 
 const items = ref([])
 const groups = ref([])
+// 动态分组：名单来自最近一次选股结果（任务管理里跑出来的池子）
+const dynamicGroups = ref([])
 const ungrouped = ref(0)
 const summary = ref({})
 const selected = ref('')
@@ -35,6 +38,8 @@ const adding = ref(false)
 const drafting = ref(false)
 const addCode = ref('')
 const activeGroup = ref('all')
+// 页面页签：跟踪清单 / 全市场选股（选股独立成页签，不再把页面撑长）
+const viewTab = ref('track')
 const showGroupManager = ref(false)
 const groupDrafts = ref([])
 const newGroupName = ref('')
@@ -81,6 +86,10 @@ const eventForm = reactive({
 
 const detailRef = ref(null)
 const detailSeries = ref('stock')
+// K 线副图：默认 DCBP 动量，可切回原 KDJ 的 J 线
+const subChart = ref('dcbp')
+// DCBP 选项：红柱是否要求底背离（对应通达信公式参数 DIV：1 要求 / 0 不要求）
+const requireDiv = ref(true)
 const darkpool = ref(null)
 const darkpoolLoading = ref(false)
 const darkpoolError = ref('')
@@ -123,6 +132,8 @@ const avgPosition = computed(() => {
 const filteredItems = computed(() => {
   if (activeGroup.value === 'all') return items.value
   if (activeGroup.value === 'none') return items.value.filter((item) => !item.group)
+  const dynamic = dynamicGroups.value.find((group) => group.key === activeGroup.value)
+  if (dynamic) return dynamic.items
   return items.value.filter((item) => item.group && item.group.id === activeGroup.value)
 })
 
@@ -278,6 +289,13 @@ const jLabel = computed(() => {
   if (j < 100) return '偏高'
   return '超买'
 })
+const dcLabel = computed(() => {
+  const bar = latest.value
+  if (!bar || bar.dc === null || bar.dc === undefined) return '—'
+  const hit = requireDiv.value ? (bar.dcbpDiv ?? bar.dcbp) : (bar.dcbpAll ?? bar.dcbp)
+  if (hit) return '底部反转红柱'
+  return Number(bar.dc) < 0 ? '0 轴下方 · 空头区' : '0 轴上方 · 多头区'
+})
 
 function money(value) {
   if (value === null || value === undefined || value === '') return '—'
@@ -352,14 +370,21 @@ function statusLabel(value) {
 function applyList(payload) {
   items.value = payload.items || []
   groups.value = payload.groups || []
+  dynamicGroups.value = payload.dynamicGroups || []
   ungrouped.value = payload.ungrouped || 0
   summary.value = payload.summary || {}
   if (
     activeGroup.value !== 'all' &&
     activeGroup.value !== 'none' &&
-    !groups.value.some((group) => group.id === activeGroup.value)
+    !groups.value.some((group) => group.id === activeGroup.value) &&
+    !dynamicGroups.value.some((group) => group.key === activeGroup.value)
   ) {
     activeGroup.value = 'all'
+  }
+  // 从任务管理跳过来时带上 ?group=screener:dcbp，直接定位到对应的选股池
+  const wantedGroup = String(route.query.group || '')
+  if (wantedGroup && dynamicGroups.value.some((group) => group.key === wantedGroup)) {
+    activeGroup.value = wantedGroup
   }
   if (!items.value.some((item) => item.code === selected.value)) {
     selected.value = items.value[0]?.code || ''
@@ -571,9 +596,38 @@ async function switchSeries(series) {
   }
 }
 
+// 选股池里的候选：还没进跟踪清单，先加进来再看详情
+function findDynamic(code) {
+  for (const group of dynamicGroups.value) {
+    const hit = group.items.find((item) => item.code === code)
+    if (hit) return hit
+  }
+  return null
+}
+
+async function addFromPool(item) {
+  adding.value = true
+  try {
+    const result = await api.post('/api/track/add', { code: item.code, name: item.name }, null, 120000)
+    applyList(result.list)
+    selected.value = result.item.code
+    router.replace({ query: { ...route.query, code: result.item.code } })
+    await loadDetail(result.item.code)
+    push(`已加入 ${result.item.name}`, 'success')
+  } catch (error) {
+    push(error.message, 'error')
+  } finally {
+    adding.value = false
+  }
+}
+
 // 下钻：点击行后，个股详情从点击位置以圆形揭示
 async function selectItem(code, event) {
   if (!code || code === selected.value) return
+  if (findDynamic(code)) {
+    push('这是选股池候选，先「加入跟踪」再看详情', 'info')
+    return
+  }
   if (event?.clientX != null) setRevealOrigin(event.clientX, event.clientY)
   selected.value = code
   router.replace({ query: { ...route.query, code } })
@@ -747,7 +801,24 @@ onMounted(async () => {
   </div>
 
   <div v-else class="stack fade-in">
-    <div class="kpi-grid">
+    <div class="tk-groups tk-view-tabs">
+      <button
+        class="tk-group-chip"
+        :class="{ active: viewTab === 'track' }"
+        @click="viewTab = 'track'"
+      >
+        跟踪清单
+      </button>
+      <button
+        class="tk-group-chip"
+        :class="{ active: viewTab === 'screener' }"
+        @click="viewTab = 'screener'"
+      >
+        全市场选股
+      </button>
+    </div>
+
+    <div v-if="viewTab === 'track'" class="kpi-grid">
       <KpiCard
         label="跟踪标的"
         :value="summary.total || 0"
@@ -789,7 +860,11 @@ onMounted(async () => {
       />
     </div>
 
-    <PanelCard title="跟踪清单" subtitle="点击行查看 K 线与买卖计划；分组由你自己定义">
+    <PanelCard
+      v-if="viewTab === 'track'"
+      title="跟踪清单"
+      subtitle="点击行查看 K 线与买卖计划；分组由你自己定义"
+    >
       <template #actions>
         <input
           v-model="addCode"
@@ -815,6 +890,16 @@ onMounted(async () => {
           class="tk-group-chip"
           :class="{ active: activeGroup === group.id }"
           @click="activeGroup = group.id"
+        >
+          {{ group.name }} <b>{{ group.count }}</b>
+        </button>
+        <button
+          v-for="group in dynamicGroups"
+          :key="group.key"
+          class="tk-group-chip"
+          :class="{ active: activeGroup === group.key }"
+          :title="`选股结果动态分组 · 数据日期 ${group.asOf || '—'}`"
+          @click="activeGroup = group.key"
         >
           {{ group.name }} <b>{{ group.count }}</b>
         </button>
@@ -966,7 +1051,15 @@ onMounted(async () => {
               </td>
               <td class="num">{{ item.plan?.positionPct || 0 }}%</td>
               <td class="num">
-                <button class="btn btn-ghost btn-xs" @click.stop="removeStock(item)">移除</button>
+                <button
+                  v-if="item.dynamic"
+                  class="btn btn-xs"
+                  :disabled="adding"
+                  @click.stop="addFromPool(item)"
+                >
+                  加入跟踪
+                </button>
+                <button v-else class="btn btn-ghost btn-xs" @click.stop="removeStock(item)">移除</button>
               </td>
             </tr>
           </tbody>
@@ -1048,7 +1141,11 @@ onMounted(async () => {
       </template>
     </PanelCard>
 
-    <PanelCard v-if="(detail && !detail.pending) || detailLoading" ref="detailRef" title="个股与信号">
+    <PanelCard
+      v-if="viewTab === 'track' && ((detail && !detail.pending) || detailLoading)"
+      ref="detailRef"
+      title="个股与信号"
+    >
       <template #titleExtra>
         <template v-if="detail">
           <span class="badge teal">{{ detail.item.board || detail.item.market }}</span>
@@ -1056,6 +1153,39 @@ onMounted(async () => {
         </template>
       </template>
       <template #actions>
+        <div
+          v-if="detail && !detail.pending"
+          class="tk-series-switch"
+          role="group"
+          aria-label="K 线副图指标"
+        >
+          <button
+            class="tk-series-btn"
+            :class="{ active: subChart === 'dcbp' }"
+            type="button"
+            title="副图：DCBP 动量曲线，0 轴下方拐头且底背离时画红柱"
+            @click="subChart = 'dcbp'"
+          >
+            DCBP 动量
+          </button>
+          <button
+            class="tk-series-btn"
+            :class="{ active: subChart === 'kdj' }"
+            type="button"
+            title="副图：KDJ 的 J 线（0 / 90 参考线）"
+            @click="subChart = 'kdj'"
+          >
+            KDJ
+          </button>
+        </div>
+        <label
+          v-if="subChart === 'dcbp'"
+          class="tk-div-toggle"
+          title="DCBP 红柱是否要求底背离：关闭后只保留「0 轴下方拐头」"
+        >
+          <input v-model="requireDiv" type="checkbox" />
+          <span>要求底背离</span>
+        </label>
         <div v-if="detail && detail.item.market === 'US'" class="tk-series-switch">
           <button
             class="tk-series-btn"
@@ -1116,6 +1246,8 @@ onMounted(async () => {
         :bars="detail?.bars || []"
         :signals="detail?.signals || []"
         :loading="detailLoading"
+        :sub-chart="subChart"
+        :require-div="requireDiv"
         height="29.5rem"
       />
 
@@ -1124,6 +1256,11 @@ onMounted(async () => {
           <span>J（KDJ）</span>
           <b>{{ latest?.j ?? '—' }}</b>
           <small>{{ jLabel }}</small>
+        </div>
+        <div class="tk-metric">
+          <span>DC（DCBP 动量）</span>
+          <b :class="(latest?.dc ?? 0) >= 0 ? 'tk-up' : 'tk-down'">{{ latest?.dc ?? '—' }}</b>
+          <small>{{ dcLabel }}</small>
         </div>
         <div class="tk-metric">
           <span>BBI</span>
@@ -1157,7 +1294,7 @@ onMounted(async () => {
       </p>
     </PanelCard>
 
-    <div v-else-if="detail && detail.pending" class="panel">
+    <div v-else-if="viewTab === 'track' && detail && detail.pending" class="panel">
       <div class="empty">
         <p>该标的还没有日线数据。</p>
         <button class="btn btn-primary btn-sm" :disabled="refreshing" @click="syncPrices(false)">同步行情</button>
@@ -1165,7 +1302,7 @@ onMounted(async () => {
     </div>
 
     <PanelCard
-      v-if="detail && !detail.pending && detail.item.market === 'US'"
+      v-if="viewTab === 'track' && detail && !detail.pending && detail.item.market === 'US'"
       title="暗盘 · 24 小时永续"
       subtitle="Hyperliquid HIP-3 自建合约市场（xyz:ANT），UTC 自然日连续交易，周末不休市"
     >
@@ -1267,7 +1404,7 @@ onMounted(async () => {
     </PanelCard>
 
     <PanelCard
-      v-if="detail && !detail.pending && detail.item.market === 'US'"
+      v-if="viewTab === 'track' && detail && !detail.pending && detail.item.market === 'US'"
       title="场外成交占比（FINRA Reg SHO）"
       subtitle="FINRA Reg SHO 日频场外(TRF/ADF)成交；含 ATS 暗池与批发商/其他场外成交，不等同于单一暗池"
     >
@@ -1366,7 +1503,15 @@ onMounted(async () => {
       </template>
     </PanelCard>
 
-    <div v-if="detail" class="grid-12">
+    <PanelCard
+      v-if="viewTab === 'screener'"
+      title="全市场选股"
+      subtitle="按固定规则从沪深主板 + 双创的候选池里筛出可纳入跟踪的标的"
+    >
+      <ScreenerPanel kind="roi" :tabs="true" />
+    </PanelCard>
+
+    <div v-if="viewTab === 'track' && detail" class="grid-12">
       <div class="col-5">
         <PanelCard title="买卖计划" subtitle="按指标位置生成草案，再按自己的节奏微调">
           <div class="plan-grid">

@@ -28,7 +28,7 @@ from ..data.sync import SyncService, latest_runs
 from ..db import Database
 from ..engine import valuation, watermark, zone_forecast
 from ..engine.valuation import Assumptions
-from ..services import backtest, lessons, market, track
+from ..services import backtest, lessons, market, screener, tasks, track
 from ..utils.common import now_iso, today_iso
 from ..utils.errors import ValidationError
 from ..web import Request, Response, Router
@@ -116,6 +116,7 @@ def create_router(context: AppContext) -> Router:
     router = Router()
     db = context.db
     sync = context.sync
+    task_runner = tasks.TaskRunner(db, sync)
 
     # ------------------------------------------------------------------ #
     # 系统
@@ -874,6 +875,183 @@ def create_router(context: AppContext) -> Router:
         return backtest.run(db, [str(code) for code in codes] if codes else None, params)
 
     # ------------------------------------------------------------------ #
+    # K 线长期归档（文件档案）
+    # ------------------------------------------------------------------ #
+    def _archive_series_id(request: Request) -> str:
+        """归档序列标识：支持 600519 或 STK:600519 两种写法。"""
+        raw = (request.q("series") or request.q("code") or "").strip()
+        if not raw:
+            raise ValidationError("缺少 series 参数")
+        if ":" in raw:
+            return raw
+        if raw.isdigit() and len(raw) == 6:
+            return f"STK:{raw}"
+        return raw
+
+    def archive_status(request: Request) -> dict:
+        """归档库整体状态：目录、序列数、根数、占用空间。"""
+        payload = dict(db.archive_status())
+        payload["backfilledAt"] = db.get_meta("archive_backfilled_at")
+        payload["directory"] = str(config.KLINE_ARCHIVE_DIR)
+        return payload
+
+    def archive_series(request: Request) -> dict:
+        """归档里的全部序列及覆盖度。"""
+        items = db.archive_series()
+        return {"series": items, "count": len(items)}
+
+    def archive_stats(request: Request) -> dict:
+        """单个序列的年度统计与总体统计。"""
+        series_id = _archive_series_id(request)
+        year = (request.q("year") or "").strip() or None
+        payload = db.archive_stats(series_id, year)
+        if not payload.get("rows"):
+            raise ValidationError(f"{series_id} 还没有归档数据")
+        payload["label"] = series_id
+        return payload
+
+    def archive_bars(request: Request) -> dict:
+        """归档里的原始 K 线（按区间 / 条数截取）。"""
+        series_id = _archive_series_id(request)
+        start = (request.q("start") or "").strip() or None
+        end = (request.q("end") or "").strip() or None
+        limit = request.q_int("limit", 260, 1, 5000)
+        rows = db.archive_candles(series_id, start, end)
+        total = len(rows)
+        if limit and total > limit:
+            rows = rows[-limit:]
+        return {
+            "seriesId": series_id,
+            "rows": rows,
+            "count": len(rows),
+            "total": total,
+            "start": rows[0]["date"] if rows else None,
+            "end": rows[-1]["date"] if rows else None,
+        }
+
+    def archive_export(request: Request) -> Response:
+        """导出某个序列的全部归档 K 线。"""
+        series_id = _archive_series_id(request)
+        text = db.archive_candles(series_id)
+        if not text:
+            raise ValidationError(f"{series_id} 还没有归档数据")
+        payload = db.archive_export_csv(series_id)
+        filename = f"kline-archive-{series_id.replace(':', '-')}.csv"
+        return Response(
+            payload.encode("utf-8-sig"),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    def archive_backfill(request: Request) -> dict:
+        """把 SQLite 里的 K 线补进归档目录（幂等，可重复执行）。"""
+        return db.backfill_archive()
+
+    # ------------------------------------------------------------------ #
+    # 任务管理
+    # ------------------------------------------------------------------ #
+    def tasks_status(request: Request) -> dict:
+        """任务清单：每个后台任务的排期、运行状态与最近一次结果。"""
+        return tasks.status(db, sync, task_runner)
+
+    def tasks_run(request: Request) -> dict:
+        """手动触发一个任务（选股在后台线程跑，前端轮询 /api/tasks）。"""
+        payload = request.json or {}
+        key = str(payload.get("key") or "").strip()
+        return task_runner.run(key)
+
+    # ------------------------------------------------------------------ #
+    # 选股（全市场筛选）
+    # ------------------------------------------------------------------ #
+    def screener_status(request: Request) -> dict:
+        """选股规则阈值 + 各类最近一次运行情况。"""
+        return screener.status(db)
+
+    def screener_results(request: Request) -> dict:
+        """读取最近一次某类选股的结果（只读本地库，不联网）。"""
+        kind = (request.q("kind") or "right-side").strip().lower()
+        limit = request.q_int("limit", 60, 1, 300)
+        return screener.results(db, kind, limit)
+
+    def screener_run(request: Request) -> dict:
+        """手动跑一轮选股：抓快照 → 候选池 → 日线 → 三类规则。"""
+        payload = request.json or {}
+        raw = payload.get("kind")
+        kinds: list[str] | None = None
+        if raw:
+            items = raw if isinstance(raw, list) else [raw]
+            kinds = [str(item).strip().lower() for item in items if str(item).strip()]
+        raw_limit = payload.get("limit")
+        limit = None
+        if raw_limit not in (None, "", 0):
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("limit 必须是数字") from exc
+        return screener.run(
+            db,
+            kinds,
+            limit,
+            bool(payload.get("refresh")),
+        )
+
+    def screener_export(request: Request) -> Response:
+        """导出最近一次选股结果为 CSV。"""
+        kind = (request.q("kind") or "right-side").strip().lower()
+        payload = screener.results(db, kind, 300)
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(
+            [
+                "排名",
+                "代码",
+                "名称",
+                "板块",
+                "收盘",
+                "涨跌幅%",
+                "成交额",
+                "60日涨幅%",
+                "ROE%",
+                "ROIC%",
+                "现金流连续期数",
+                "短期趋势",
+                "长期趋势",
+                "J值",
+                "距长期趋势%",
+                "标签",
+                "说明",
+            ]
+        )
+        for index, row in enumerate(payload["results"], start=1):
+            writer.writerow(
+                [
+                    index,
+                    row.get("code"),
+                    row.get("name"),
+                    row.get("board"),
+                    row.get("close"),
+                    row.get("change_pct"),
+                    row.get("amount"),
+                    row.get("return60"),
+                    row.get("roe"),
+                    row.get("roic"),
+                    row.get("cashflow_periods"),
+                    row.get("base"),
+                    row.get("trend"),
+                    row.get("j"),
+                    row.get("distance_pct"),
+                    " / ".join(row.get("tags") or []),
+                    row.get("reason"),
+                ]
+            )
+        filename = f"valuemeasure-screener-{kind}-{today_iso()}.csv"
+        return Response(
+            buffer.getvalue().encode("utf-8-sig"),
+            content_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # ------------------------------------------------------------------ #
     # 路由注册
     # ------------------------------------------------------------------ #
     router.get("/api/health", health)
@@ -905,6 +1083,20 @@ def create_router(context: AppContext) -> Router:
     router.get("/api/intraday/history", intraday_history)
     router.get("/api/intraday/forecast", intraday_forecast)
     router.post("/api/intraday/sync", intraday_sync)
+
+    router.get("/api/archive/status", archive_status)
+    router.get("/api/archive/series", archive_series)
+    router.get("/api/archive/stats", archive_stats)
+    router.get("/api/archive/bars", archive_bars)
+    router.get("/api/archive/export.csv", archive_export)
+    router.post("/api/archive/backfill", archive_backfill)
+
+    router.get("/api/tasks", tasks_status)
+    router.post("/api/tasks/run", tasks_run)
+    router.get("/api/screener/status", screener_status)
+    router.get("/api/screener/results", screener_results)
+    router.post("/api/screener/run", screener_run)
+    router.get("/api/screener/export.csv", screener_export)
 
     router.get("/api/track/list", track_list)
     router.get("/api/track/detail", track_detail)

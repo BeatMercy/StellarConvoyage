@@ -313,6 +313,19 @@ def sync_daily(database: Database, now: datetime | None = None) -> dict:
 
     database.upsert_many("AMV", [(trade_date, close_v)], source)
     database.upsert_candles("AMV", [(trade_date, open_v, high_v, low_v, close_v)], source)
+    # 全 A 快照顺手落库：选股直接复用，不再重复抓一次全市场。
+    # 只有东财口径能落：腾讯兜底缺涨跌幅 / 成交额 / ROE，写进去会让选股候选池为空
+    if source == "eastmoney_sync":
+        try:
+            from . import screener_data
+
+            database.replace_stock_snapshot(
+                trade_date, screener_data.snapshot_rows_from_clist(rows)
+            )
+        except Exception as exc:  # noqa: BLE001 - 快照失败不影响 AMV 主流程
+            logger.warning("全 A 快照落库失败：%s", exc)
+    else:
+        logger.info("全 A 快照来自腾讯兜底，字段不全，不落快照表")
     database.replace_amv_state_history(trade_date, new_states)
     latest_state_date = database.amv_state_latest_date()
     if not latest_state_date or trade_date >= latest_state_date:

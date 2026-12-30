@@ -719,6 +719,18 @@ def _slice_range(bars: list[dict], start: str | None, end: str | None) -> list[d
     return out
 
 
+def _coverage(db, series_id: str) -> dict:
+    """回测可用数据的覆盖度：归档档案 + SQLite 热数据合并后的实际区间。"""
+    rows = db.candles_for_backtest(series_id)
+    if not rows:
+        return {"rows": 0, "firstDate": None, "lastDate": None}
+    return {
+        "rows": len(rows),
+        "firstDate": rows[0]["date"],
+        "lastDate": rows[-1]["date"],
+    }
+
+
 def _manual_item(db, raw_code: str) -> dict | None:
     """手动输入的代码：本地已有日线就返回一个最小化的标的描述。
 
@@ -732,7 +744,7 @@ def _manual_item(db, raw_code: str) -> dict | None:
     except ValidationError:
         return None
     sid = track.series_id(info["code"])
-    coverage = db.candle_coverage(sid)
+    coverage = _coverage(db, sid)
     if not coverage.get("rows"):
         return None
     return {
@@ -794,7 +806,7 @@ def run(
     used_series: list[str] = []
     for item in items:
         sid = track.series_id(item["code"])
-        rows = db.candles(sid)
+        rows = db.candles_for_backtest(sid)
         if not rows:
             skipped.append({"code": item["code"], "name": item.get("name"), "reason": "本地没有日线数据"})
             continue

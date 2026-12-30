@@ -13,6 +13,7 @@ const state = reactive({
 
 let timer = null
 let token = 0
+let doneHandler = null
 
 function apply(status) {
   state.running = Boolean(status?.running)
@@ -41,8 +42,15 @@ export function useSync() {
       if (wasRunning && status.lastRun) {
         const run = status.lastRun
         const ok = run.status === 'success' || run.status === 'partial'
-        push(run.message || (ok ? '数据同步完成' : '数据同步失败'), ok ? 'success' : 'error', 6000)
-        await refresh(true)
+        const handler = doneHandler
+        doneHandler = null
+        if (handler) {
+          // 页面自己接管提示（例如 0AMV：区分「已更新」「盘中跳过」）
+          await handler(run)
+        } else {
+          push(run.message || (ok ? '数据同步完成' : '数据同步失败'), ok ? 'success' : 'error', 6000)
+          await refresh(true)
+        }
       }
     } catch (error) {
       timer = null
@@ -63,6 +71,23 @@ export function useSync() {
     }
   }
 
+  async function triggerSeries(seriesIds, options = {}) {
+    if (state.running) return
+    const label = options.label || '数据同步'
+    doneHandler = options.onDone || null
+    try {
+      await api.post('/api/system/sync', { series: seriesIds, trigger: 'manual' })
+      state.running = true
+      state.message = '同步任务已启动，正在连接数据源…'
+      push(label + '已启动', 'info')
+      token += 1
+      timer = window.setTimeout(() => poll(token), 800)
+    } catch (error) {
+      doneHandler = null
+      push(error.message, 'error')
+    }
+  }
+
   async function refreshStatus() {
     try {
       const status = await api.get('/api/system/sync/status')
@@ -76,5 +101,5 @@ export function useSync() {
     }
   }
 
-  return { state, trigger, refreshStatus }
+  return { state, trigger, triggerSeries, refreshStatus }
 }

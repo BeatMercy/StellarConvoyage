@@ -228,6 +228,8 @@ __marimo__/
 .venv/
 backend/data/*.db
 backend/data/*.db-*
+# K 线长期归档目录（数据资产，按标的 + 年份落 CSV）
+backend/data/klines/
 backend/data/*.log
 
 # Node / frontend

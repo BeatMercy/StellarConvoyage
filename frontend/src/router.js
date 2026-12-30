@@ -4,8 +4,10 @@ import DashboardView from './views/DashboardView.vue'
 import PlaygroundView from './views/PlaygroundView.vue'
 import AmvView from './views/AmvView.vue'
 import TrackView from './views/TrackView.vue'
+import TasksView from './views/TasksView.vue'
 import LessonsView from './views/LessonsView.vue'
 import DataCenterView from './views/DataCenterView.vue'
+import ArchiveView from './views/ArchiveView.vue'
 import TheoryView from './views/TheoryView.vue'
 
 const router = createRouter({
@@ -52,6 +54,16 @@ const router = createRouter({
       },
     },
     {
+      path: '/tasks',
+      name: 'tasks',
+      component: TasksView,
+      meta: {
+        title: '任务管理',
+        subtitle: '行情同步与选股任务 · 排期 / 状态 / 手动触发',
+        nav: 'tasks',
+      },
+    },
+    {
       path: '/lessons',
       name: 'lessons',
       component: LessonsView,
@@ -69,6 +81,16 @@ const router = createRouter({
         title: '利率数据中心',
         subtitle: 'FRED / 财政部 / 纽约联储 多源同步与覆盖度',
         nav: 'data',
+      },
+    },
+    {
+      path: '/archive',
+      name: 'archive',
+      component: ArchiveView,
+      meta: {
+        title: 'K线归档',
+        subtitle: '按标的按年份的长期档案 · 无限累计 · 统计回测',
+        nav: 'archive',
       },
     },
     {

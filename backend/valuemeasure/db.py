@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .config import DB_PATH, ensure_dirs
+from .store.kline_archive import KlineArchive, archive as kline_archive, is_archivable
 from .utils.common import now_iso
 
 SCHEMA = """
@@ -215,6 +216,91 @@ CREATE TABLE IF NOT EXISTS intraday_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_intraday_sessions_date
     ON intraday_sessions (obs_date);
+
+-- 全 A 每日快照：选股粗筛与「市场整体方向」的输入
+CREATE TABLE IF NOT EXISTS stock_daily_snapshot (
+    trade_date TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    name       TEXT,
+    board      TEXT,
+    close      REAL,
+    change_pct REAL,
+    amount     REAL,
+    turnover   REAL,
+    pe         REAL,
+    pb         REAL,
+    float_cap  REAL,
+    total_cap  REAL,
+    return60   REAL,
+    return_ytd REAL,
+    roe        REAL,
+    net_profit REAL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (trade_date, code)
+);
+CREATE INDEX IF NOT EXISTS idx_stock_snapshot_code
+    ON stock_daily_snapshot (code, trade_date);
+
+-- 财务指标缓存：F10 主要财务指标，ROI / 现金流选股用
+CREATE TABLE IF NOT EXISTS stock_fundamentals (
+    code               TEXT NOT NULL,
+    report_date        TEXT NOT NULL,
+    report_name        TEXT,
+    roe                REAL,
+    roic               REAL,
+    cashflow_per_share REAL,
+    net_cash_operate  REAL,
+    net_profit         REAL,
+    revenue            REAL,
+    gross_margin       REAL,
+    debt_ratio         REAL,
+    source             TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (code, report_date)
+);
+
+-- 选股运行记录：每次筛选用的规则参数与结论
+CREATE TABLE IF NOT EXISTS screener_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    as_of      TEXT,
+    params     TEXT,
+    summary    TEXT,
+    message    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_screener_runs_kind ON screener_runs (kind, id);
+
+-- 选股结果：命中的标的 + 触发原因，可回溯
+CREATE TABLE IF NOT EXISTS screener_results (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            INTEGER NOT NULL,
+    kind              TEXT NOT NULL,
+    code              TEXT NOT NULL,
+    name              TEXT,
+    market            TEXT,
+    board             TEXT,
+    close             REAL,
+    change_pct        REAL,
+    amount            REAL,
+    turnover          REAL,
+    float_cap         REAL,
+    return60          REAL,
+    roe               REAL,
+    roic              REAL,
+    cashflow_periods  INTEGER,
+    base              REAL,
+    trend             REAL,
+    j                 REAL,
+    distance_pct      REAL,
+    score             REAL,
+    tags              TEXT,
+    reason            TEXT,
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_screener_results_run
+    ON screener_results (kind, run_id, score DESC);
 """
 
 
@@ -225,8 +311,14 @@ class Database:
     并依赖 WAL 模式保证读写并发。
     """
 
-    def __init__(self, path: str | Path = DB_PATH):
+    def __init__(self, path: str | Path = DB_PATH, archive=None):
         self.path = Path(path)
+        # K 线长期归档：目录默认跟随数据库（同一个 data 目录），测试库自动隔离
+        self.archive = (
+            archive
+            if archive is not None
+            else KlineArchive(root=Path(self.path).parent / "klines")
+        )
         self._write_lock = threading.Lock()
         self._initialized = False
 
@@ -282,6 +374,24 @@ class Database:
                     "ALTER TABLE series_state ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0"
                 )
         self._initialized = True
+        self._maybe_backfill_archive()
+
+    def _maybe_backfill_archive(self) -> None:
+        """首次启动把 SQLite 里的现有 K 线回填进文件档案（只做一次）。"""
+        try:
+            if self.get_meta("archive_backfilled_at"):
+                return
+            result = self.backfill_archive()
+            if result.get("rows"):
+                import logging
+
+                logging.getLogger("valuemeasure.db").info(
+                    "K 线归档回填完成：%s 个序列 / %s 根",
+                    result.get("series"),
+                    result.get("rows"),
+                )
+        except Exception:  # noqa: BLE001 - 回填失败不影响启动
+            pass
 
     # ------------------------------------------------------------------ #
     # 观测值
@@ -349,6 +459,7 @@ class Database:
         source: str,
     ) -> int:
         records = []
+        archive_rows = []
         stamp = now_iso()
         for row in rows:
             values = tuple(row)
@@ -372,6 +483,9 @@ class Database:
             records.append(
                 (series_id, str(day)[:10], open_v, high_v, low_v, close_v, volume_v, source, stamp)
             )
+            archive_rows.append(
+                (str(day)[:10], open_v, high_v, low_v, close_v, volume_v, source)
+            )
         if not records:
             return 0
         with self._write_lock, self.session() as connection:
@@ -390,6 +504,13 @@ class Database:
                 """,
                 records,
             )
+        # 双写归档：SQLite 是热数据，文件档案才是长期资产
+        # 只有真实行情源进档案，演示序列与测试数据一律排除
+        if is_archivable(source):
+            try:
+                self.archive.write_bars(series_id, archive_rows, source)
+            except Exception:  # noqa: BLE001 - 归档失败不能影响热数据
+                pass
         return len(records)
 
     def replace_candles(
@@ -433,6 +554,67 @@ class Database:
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------ #
+    # K 线长期归档（文件档案：与 SQLite 热数据并存，可独立管理与统计）
+    # ------------------------------------------------------------------ #
+    def archive_candles(
+        self, series_id: str, start: str | None = None, end: str | None = None
+    ) -> list[dict]:
+        """归档目录里的 K 线（跨年份拼接，按日期升序）。"""
+        return self.archive.read_bars(series_id, start, end)
+
+    def archive_coverage(self, series_id: str) -> dict:
+        return self.archive.coverage(series_id)
+
+    def archive_series(self) -> list[dict]:
+        return self.archive.series()
+
+    def archive_status(self) -> dict:
+        return self.archive.status()
+
+    def archive_stats(self, series_id: str, year: str | None = None) -> dict:
+        return self.archive.stats(series_id, year)
+
+    def archive_export_csv(self, series_id: str) -> str:
+        return self.archive.export_csv(series_id)
+
+    def backfill_archive(self) -> dict:
+        """把 SQLite 里已有的 K 线一次性回填进文件档案。"""
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT series_id, obs_date, open, high, low, close, volume, source "
+                "FROM candles ORDER BY series_id, obs_date"
+            ).fetchall()
+        grouped: dict[str, list[tuple]] = {}
+        for row in rows:
+            source = str(row["source"] or "")
+            if not is_archivable(source):
+                continue
+            grouped.setdefault(str(row["series_id"]), []).append(
+                (
+                    str(row["obs_date"]),
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    float(row["volume"] or 0.0),
+                    source,
+                )
+            )
+        total = 0
+        for series_id, items in grouped.items():
+            result = self.archive.write_bars(series_id, items)
+            total += int(result.get("rows") or 0)
+        self.set_meta("archive_backfilled_at", now_iso())
+        return {"series": len(grouped), "rows": total}
+
+    def candles_for_backtest(self, series_id: str) -> list[dict]:
+        """回测取数：归档历史 + SQLite 热数据合并（同一日期以热数据为准）。"""
+        merged = {row["date"]: row for row in self.archive.read_bars(series_id)}
+        for row in self.candles(series_id):
+            merged[row["date"]] = row
+        return [merged[day] for day in sorted(merged)]
 
     # ------------------------------------------------------------------ #
     # 美股场外（暗盘）日数据
@@ -1184,6 +1366,7 @@ class Database:
         """
         key = str(series_id)
         stamp = now_iso()
+        input_rows = [tuple(row) for row in rows]
         to_write: list[tuple] = []
         bad: list[tuple[str, str, str]] = []
         inserted = 0
@@ -1202,7 +1385,7 @@ class Database:
             else None
         )
 
-        for row in rows:
+        for row in input_rows:
             values = tuple(row)
             reason = self._bar_quarantine_reason(values)
             if reason is not None:
@@ -1257,6 +1440,14 @@ class Database:
 
         if bad:
             self.quarantine_bars(key, bad)
+
+        # 双写归档：抓回来的整段历史都进文件档案（归档自带改写窗口与去重）
+        # 只有真实行情源进档案，演示序列与测试数据一律排除
+        if is_archivable(source):
+            try:
+                self.archive.write_bars(key, input_rows, source)
+            except Exception:  # noqa: BLE001 - 归档失败不能影响热数据
+                pass
 
         coverage = self.candle_coverage(key)
         return {
@@ -1452,41 +1643,36 @@ class Database:
     def data_fingerprint(self, series_ids: Iterable[str]) -> dict:
         """对参与回测的本地日线计算指纹（行数 / 覆盖区间 / 校验和）。
 
-        回测只读本地 SQLite，不发任何外部请求；指纹用于确认
-        「同一份数据 + 同一组参数 = 同一份结论」。
+        回测只读本地数据（归档档案 + SQLite 热数据），不发任何外部请求；
+        指纹用于确认「同一份数据 + 同一组参数 = 同一份结论」。
         """
         ids = sorted({str(item) for item in series_ids})
         digest = hashlib.sha256()
         rows = 0
         first_date: str | None = None
         last_date: str | None = None
-        with self.session() as connection:
-            for key in ids:
-                for row in connection.execute(
-                    "SELECT obs_date, open, high, low, close, volume FROM candles "
-                    "WHERE series_id = ? ORDER BY obs_date ASC",
-                    (key,),
-                ).fetchall():
-                    rows += 1
-                    day = str(row["obs_date"])
-                    if first_date is None or day < first_date:
-                        first_date = day
-                    if last_date is None or day > last_date:
-                        last_date = day
-                    digest.update(
-                        "|".join(
-                            [
-                                key,
-                                day,
-                                f"{float(row['open']):.4f}",
-                                f"{float(row['high']):.4f}",
-                                f"{float(row['low']):.4f}",
-                                f"{float(row['close']):.4f}",
-                                f"{float(row['volume'] or 0):.0f}",
-                            ]
-                        ).encode("utf-8")
-                    )
-                    digest.update(b"\n")
+        for key in ids:
+            for row in self.candles_for_backtest(key):
+                rows += 1
+                day = str(row["date"])
+                if first_date is None or day < first_date:
+                    first_date = day
+                if last_date is None or day > last_date:
+                    last_date = day
+                digest.update(
+                    "|".join(
+                        [
+                            key,
+                            day,
+                            f"{float(row['open']):.4f}",
+                            f"{float(row['high']):.4f}",
+                            f"{float(row['low']):.4f}",
+                            f"{float(row['close']):.4f}",
+                            f"{float(row.get('volume') or 0):.0f}",
+                        ]
+                    ).encode("utf-8")
+                )
+                digest.update(b"\n")
         return {
             "series": len(ids),
             "rows": rows,
@@ -1528,6 +1714,317 @@ class Database:
                     item[key] = {}
             result.append(item)
         return result
+
+    # ------------------------------------------------------------------ #
+    # 全 A 快照 / 财务指标 / 选股结果
+    # ------------------------------------------------------------------ #
+    def replace_stock_snapshot(self, trade_date: str, rows: Iterable[dict]) -> int:
+        """写入某个交易日的全 A 快照（选股粗筛的输入）。"""
+        stamp = now_iso()
+        records: list[tuple] = []
+        for row in rows:
+            code = str(row.get("code") or "").strip()
+            if not code:
+                continue
+            records.append(
+                (
+                    str(trade_date)[:10],
+                    code,
+                    str(row.get("name") or ""),
+                    str(row.get("board") or ""),
+                    row.get("close"),
+                    row.get("changePct"),
+                    row.get("amount"),
+                    row.get("turnover"),
+                    row.get("pe"),
+                    row.get("pb"),
+                    row.get("floatCap"),
+                    row.get("totalCap"),
+                    row.get("return60"),
+                    row.get("returnYtd"),
+                    row.get("roe"),
+                    row.get("netProfit"),
+                    stamp,
+                )
+            )
+        if not records:
+            return 0
+        with self._write_lock, self.session() as connection:
+            connection.executemany(
+                """
+                INSERT INTO stock_daily_snapshot (
+                    trade_date, code, name, board, close, change_pct, amount, turnover,
+                    pe, pb, float_cap, total_cap, return60, return_ytd, roe, net_profit, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (trade_date, code) DO UPDATE SET
+                    name = excluded.name,
+                    board = excluded.board,
+                    close = excluded.close,
+                    change_pct = excluded.change_pct,
+                    amount = excluded.amount,
+                    turnover = excluded.turnover,
+                    pe = excluded.pe,
+                    pb = excluded.pb,
+                    float_cap = excluded.float_cap,
+                    total_cap = excluded.total_cap,
+                    return60 = excluded.return60,
+                    return_ytd = excluded.return_ytd,
+                    roe = excluded.roe,
+                    net_profit = excluded.net_profit,
+                    updated_at = excluded.updated_at
+                """,
+                records,
+            )
+        return len(records)
+
+    def stock_snapshot(self, trade_date: str) -> list[dict]:
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM stock_daily_snapshot WHERE trade_date = ? ORDER BY amount DESC",
+                (str(trade_date)[:10],),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_stock_snapshot(self) -> dict | None:
+        """最近一个已有全 A 快照的交易日及其内容。"""
+        with self.session() as connection:
+            row = connection.execute(
+                "SELECT trade_date, COUNT(*) n FROM stock_daily_snapshot "
+                "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 1"
+            ).fetchone()
+        if not row or int(row["n"]) <= 0:
+            return None
+        trade_date = str(row["trade_date"])
+        return {"date": trade_date, "count": int(row["n"]), "rows": self.stock_snapshot(trade_date)}
+
+    def prune_stock_snapshots(self, keep_days: int = 30) -> int:
+        """只保留最近若干个交易日的全 A 快照，避免快照表无限增长。"""
+        with self._write_lock, self.session() as connection:
+            cursor = connection.execute(
+                "DELETE FROM stock_daily_snapshot WHERE trade_date < "
+                "(SELECT MIN(trade_date) FROM (SELECT DISTINCT trade_date FROM stock_daily_snapshot "
+                "ORDER BY trade_date DESC LIMIT ?))",
+                (int(keep_days),),
+            )
+            return int(cursor.rowcount or 0)
+
+    def stock_snapshot_dates(self, limit: int = 10) -> list[str]:
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT trade_date, COUNT(*) n FROM stock_daily_snapshot "
+                "GROUP BY trade_date ORDER BY trade_date DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [str(row["trade_date"]) for row in rows if int(row["n"]) > 0]
+
+    def upsert_stock_fundamentals(self, code: str, reports: Iterable[dict]) -> int:
+        """缓存 F10 主要财务指标（按报告期）。"""
+        stamp = now_iso()
+        records: list[tuple] = []
+        for report in reports:
+            report_date = str(report.get("reportDate") or "")[:10]
+            if not report_date:
+                continue
+            records.append(
+                (
+                    str(code),
+                    report_date,
+                    str(report.get("reportName") or ""),
+                    report.get("roe"),
+                    report.get("roic"),
+                    report.get("cashflowPerShare"),
+                    report.get("netCashOperate"),
+                    report.get("netProfit"),
+                    report.get("revenue"),
+                    report.get("grossMargin"),
+                    report.get("debtRatio"),
+                    "eastmoney_f10",
+                    stamp,
+                )
+            )
+        if not records:
+            return 0
+        with self._write_lock, self.session() as connection:
+            connection.executemany(
+                """
+                INSERT INTO stock_fundamentals (
+                    code, report_date, report_name, roe, roic, cashflow_per_share,
+                    net_cash_operate, net_profit, revenue, gross_margin, debt_ratio,
+                    source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (code, report_date) DO UPDATE SET
+                    report_name = excluded.report_name,
+                    roe = excluded.roe,
+                    roic = excluded.roic,
+                    cashflow_per_share = excluded.cashflow_per_share,
+                    net_cash_operate = excluded.net_cash_operate,
+                    net_profit = excluded.net_profit,
+                    revenue = excluded.revenue,
+                    gross_margin = excluded.gross_margin,
+                    debt_ratio = excluded.debt_ratio,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                records,
+            )
+        return len(records)
+
+    def stock_fundamentals(self, code: str) -> list[dict]:
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM stock_fundamentals WHERE code = ? ORDER BY report_date DESC",
+                (str(code),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_screener_run(
+        self, kind: str, params: dict, as_of: str | None = None
+    ) -> int:
+        with self._write_lock, self.session() as connection:
+            cursor = connection.execute(
+                "INSERT INTO screener_runs (created_at, kind, status, as_of, params) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    now_iso(),
+                    str(kind),
+                    "running",
+                    as_of,
+                    json.dumps(params, ensure_ascii=False, default=str),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def finish_screener_run(
+        self, run_id: int, status: str, summary: dict, message: str
+    ) -> None:
+        with self._write_lock, self.session() as connection:
+            connection.execute(
+                "UPDATE screener_runs SET status = ?, summary = ?, message = ? WHERE id = ?",
+                (
+                    str(status),
+                    json.dumps(summary, ensure_ascii=False, default=str),
+                    str(message)[:500],
+                    int(run_id),
+                ),
+            )
+
+    def save_screener_results(self, run_id: int, kind: str, rows: Iterable[dict]) -> int:
+        stamp = now_iso()
+        records: list[tuple] = []
+        for row in rows:
+            records.append(
+                (
+                    int(run_id),
+                    str(kind),
+                    str(row.get("code")),
+                    str(row.get("name") or ""),
+                    str(row.get("market") or ""),
+                    str(row.get("board") or ""),
+                    row.get("close"),
+                    row.get("changePct"),
+                    row.get("amount"),
+                    row.get("turnover"),
+                    row.get("floatCap"),
+                    row.get("return60"),
+                    row.get("roe"),
+                    row.get("roic"),
+                    row.get("cashflowPeriods"),
+                    row.get("base"),
+                    row.get("trend"),
+                    row.get("j"),
+                    row.get("distancePct"),
+                    row.get("score"),
+                    json.dumps(row.get("tags") or [], ensure_ascii=False),
+                    str(row.get("reason") or "")[:300],
+                    stamp,
+                )
+            )
+        if not records:
+            return 0
+        with self._write_lock, self.session() as connection:
+            connection.executemany(
+                """
+                INSERT INTO screener_results (
+                    run_id, kind, code, name, market, board, close, change_pct, amount,
+                    turnover, float_cap, return60, roe, roic, cashflow_periods, base,
+                    trend, j, distance_pct, score, tags, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                records,
+            )
+        return len(records)
+
+    def latest_screener_run(self, kind: str | None = None) -> dict | None:
+        with self.session() as connection:
+            if kind:
+                row = connection.execute(
+                    "SELECT * FROM screener_runs WHERE kind = ? ORDER BY id DESC LIMIT 1",
+                    (str(kind),),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM screener_runs ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        for key in ("params", "summary"):
+            try:
+                item[key] = json.loads(item[key]) if item.get(key) else {}
+            except (TypeError, ValueError):
+                item[key] = {}
+        return item
+
+    def latest_screener_results(self, kind: str, limit: int = 60) -> list[dict]:
+        run = self.latest_screener_run(kind)
+        if not run:
+            return []
+        with self.session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM screener_results WHERE run_id = ? AND kind = ? "
+                "ORDER BY score DESC, id ASC LIMIT ?",
+                (int(run["id"]), str(kind), int(limit)),
+            ).fetchall()
+        results: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["tags"] = json.loads(item["tags"]) if item.get("tags") else []
+            except (TypeError, ValueError):
+                item["tags"] = []
+            results.append(item)
+        return results
+
+    def screener_status(self) -> list[dict]:
+        with self.session() as connection:
+            groups = connection.execute(
+                "SELECT kind, COUNT(*) n, MAX(id) last_id FROM screener_runs GROUP BY kind"
+            ).fetchall()
+            output: list[dict] = []
+            for group in groups:
+                kind = str(group["kind"])
+                run = connection.execute(
+                    "SELECT * FROM screener_runs WHERE id = ?", (int(group["last_id"]),)
+                ).fetchone()
+                item = dict(run) if run else {}
+                for key in ("params", "summary"):
+                    try:
+                        item[key] = json.loads(item[key]) if item.get(key) else {}
+                    except (TypeError, ValueError):
+                        item[key] = {}
+                count = connection.execute(
+                    "SELECT COUNT(*) c FROM screener_results WHERE run_id = ?",
+                    (int(group["last_id"]),),
+                ).fetchone()
+                output.append(
+                    {
+                        "kind": kind,
+                        "runs": int(group["n"]),
+                        "results": int(count["c"]) if count else 0,
+                        "lastRun": item,
+                    }
+                )
+        return output
 
 
 db = Database()

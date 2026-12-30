@@ -187,6 +187,51 @@ class IndicatorTests(unittest.TestCase):
         kinds = {signal["kind"] for signal in result["signals"]}
         self.assertIn("buy", kinds)
 
+    @staticmethod
+    def _dcbp_points() -> list[tuple[float, float, float, float, float]]:
+        """先涨 → 回落 → 反弹 → 再回落（价格更低但跌势更缓）→ 反弹，构造底背离。"""
+        points: list[tuple[float, float, float, float, float]] = []
+        close = 20.0
+        phases = ((12, 1.004, 1.005, 0.997), (6, 0.986, 1.003, 0.998), (4, 1.012, 1.003, 0.996), (6, 0.992, 1.003, 0.998), (2, 1.02, 1.003, 0.996))
+        for count, step, high_k, low_k in phases:
+            for _ in range(count):
+                open_ = close
+                close = round(close * step, 2)
+                points.append((open_, round(close * high_k, 2), round(close * low_k, 2), close, 100_000))
+        return points
+
+    def test_dcbp_bottom_divergence_bar(self) -> None:
+        result = indicator.analyze(_build_bars(self._dcbp_points()))
+        bars = result["bars"]
+        for key in ("dc", "dcbp", "dcbpDiv", "dcbpAll", "dcbar"):
+            self.assertIn(key, bars[-1])
+        self.assertEqual([i for i, bar in enumerate(bars) if bar["dcbp"]], [28])
+        self.assertEqual([i for i, bar in enumerate(bars) if bar["dcbpDiv"]], [28])
+        self.assertGreater(
+            sum(1 for bar in bars if bar["dcbpAll"]),
+            sum(1 for bar in bars if bar["dcbpDiv"]),
+        )
+        signal = bars[28]
+        self.assertLess(signal["dc"], 0)
+        self.assertIsNotNone(signal["dcbar"])
+        self.assertLess(signal["dcbar"], 0)
+        self.assertGreater(signal["dc"], signal["dcbar"])
+        self.assertTrue(result["latest"]["dcbp"] is False)
+        self.assertIsNone(bars[-1]["dcbar"])
+
+    def test_dcbp_quiet_uptrend_has_no_signal(self) -> None:
+        result = indicator.analyze(_build_bars(_uptrend(80)))
+        self.assertFalse(any(bar["dcbp"] for bar in result["bars"]))
+        self.assertTrue(all(bar["dc"] is not None for bar in result["bars"]))
+        self.assertTrue(all(bar["dc"] > 0 for bar in result["bars"][1:]))
+
+    def test_dcbp_without_divergence_filter_fires_more(self) -> None:
+        points = self._dcbp_points()
+        with_div = sum(1 for bar in indicator.analyze(_build_bars(points))["bars"] if bar["dcbp"])
+        loose = indicator.IndicatorSettings(dcbp_div=False)
+        without_div = sum(1 for bar in indicator.analyze(_build_bars(points), loose)["bars"] if bar["dcbp"])
+        self.assertGreater(without_div, with_div)
+
     def test_series_length_and_shape(self) -> None:
         result = indicator.analyze(_build_bars(_uptrend(80)))
         self.assertEqual(len(result["bars"]), 80)

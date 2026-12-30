@@ -421,6 +421,53 @@ def plan_for(db: Database, raw_code: str) -> dict:
     payload["status"] = item.get("status")
     return payload
 
+# 动态分组：名单来自最近一次选股结果，不落库，随选股刷新
+DYNAMIC_GROUPS = (
+    {"kind": "dcbp", "key": "screener:dcbp", "name": "DCBP 选股池"},
+    {"kind": "right-side", "key": "screener:right-side", "name": "右侧趋势选股"},
+    {"kind": "roi", "key": "screener:roi", "name": "ROI 现金流选股"},
+    {"kind": "deep-buy", "key": "screener:deep-buy", "name": "趋势买点选股"},
+)
+
+
+def _dynamic_groups(db: Database, limit: int = 60) -> list[dict]:
+    """选股结果生成的动态分组：每次按最近一次选股结果实时生成。"""
+    groups: list[dict] = []
+    for source in DYNAMIC_GROUPS:
+        rows = db.latest_screener_results(source["kind"], limit)
+        if not rows:
+            continue
+        items = [
+            {
+                "code": row["code"],
+                "name": row.get("name") or row["code"],
+                "market": row.get("market"),
+                "board": row.get("board"),
+                "group": {"id": source["key"], "name": source["name"], "dynamic": True},
+                "latest": {"close": row.get("close"), "changePct": row.get("change_pct")},
+                "signals": [],
+                "tags": row.get("tags") or [],
+                "reason": row.get("reason"),
+                "dynamic": True,
+                "source": source["kind"],
+            }
+            for row in rows
+        ]
+        run = db.latest_screener_run(source["kind"])
+        groups.append(
+            {
+                "key": source["key"],
+                "name": source["name"],
+                "dynamic": True,
+                "source": source["kind"],
+                "count": len(items),
+                "asOf": (run or {}).get("as_of"),
+                "items": items,
+            }
+        )
+    return groups
+
+
 def list_payload(db: Database) -> dict:
     groups = db.track_groups()
     groups_by_id = {group["id"]: group for group in groups}
@@ -438,6 +485,7 @@ def list_payload(db: Database) -> dict:
     return {
         "items": items,
         "groups": [{**group, "count": counts.get(group["id"], 0)} for group in groups],
+        "dynamicGroups": _dynamic_groups(db),
         "ungrouped": counts.get(None, 0),
         "summary": _summary(items),
         "settings": {

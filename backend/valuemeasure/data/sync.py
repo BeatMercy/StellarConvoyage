@@ -208,7 +208,7 @@ class SyncService:
             with self._state_lock:
                 self._state["runId"] = run_id
 
-            fetched, errors = self._fetch(targets)
+            fetched, errors, skipped = self._fetch(targets)
             with self._state_lock:
                 self._state.update({"progress": 70, "message": "正在写入观测数据…"})
 
@@ -228,6 +228,10 @@ class SyncService:
                 }
             derived_count = self.rebuild_derived()
             perp_outcome = self.sync_perp_daily()
+            # 本轮同步目标里含 0AMV 就刷新右侧选股：
+            # 即便 0AMV 当日已同步过，候选日线可能已有新数据，名单需要跟着更新
+            if config.SCREENER_AUTO_RIGHT_SIDE and "AMV" in targets:
+                self._start_right_side_screener()
             mode = self.data_mode()
             self.db.set_meta("data_mode", mode)
             self.db.set_meta("last_sync_at", now_iso())
@@ -237,6 +241,9 @@ class SyncService:
                 status = "success"
             elif stored:
                 status = "partial"
+            elif skipped and not errors:
+                # 全部目标都只是「不需要写」（例如 0AMV 当日已同步过），不是失败
+                status = "skipped"
             else:
                 status = "failed"
 
@@ -244,11 +251,14 @@ class SyncService:
             message_parts = [f"更新 {len(stored)}/{len(targets)} 条序列，共 {total_points} 个观测"]
             if missing:
                 message_parts.append("未更新：" + "、".join(missing))
+            if skipped:
+                message_parts.append("；".join(skipped))
             message = "；".join(message_parts)
             detail = {
                 "series": stored,
                 "missing": missing,
                 "errors": errors,
+                "skipped": skipped,
                 "derived": derived_count,
                 "perp": perp_outcome,
                 "dataMode": mode,
@@ -295,11 +305,19 @@ class SyncService:
             )
         return targets
 
-    def _fetch(self, targets: list[str]) -> tuple[dict[str, tuple[str, list[tuple[str, float]]]], list[str]]:
+    def _fetch(
+        self, targets: list[str]
+    ) -> tuple[dict[str, tuple[str, list[tuple[str, float]]]], list[str], list[str]]:
+        """抓取目标序列。返回 (fetched, errors, skipped)。
+
+        skipped 装的是「本来就不用写」的跳过（例如 0AMV 当日已同步过），
+        它不是错误，单独列出来避免运行记录被标成失败。
+        """
         start = SYNC_START_DATE
         end = date.today()
         fetched: dict[str, tuple[str, list[tuple[str, float]]]] = {}
         errors: list[str] = []
+        skipped: list[str] = []
 
         fred_alive = True
         for series_id in targets:
@@ -347,24 +365,57 @@ class SyncService:
         if "AMV" in targets:
             try:
                 result = amv_sync.sync_daily(self.db)
-                close = result.get("close")
-                if close is not None:
-                    source = result.get("source") or "eastmoney_sync"
-                    fetched["AMV"] = (source, [(result["date"], float(close))])
-                    logger.info(
-                        "0AMV 同步 %s：stocks=%s close=%s source=%s",
-                        result["date"],
-                        result.get("stocks"),
-                        close,
-                        source,
-                    )
+                if result.get("skipped"):
+                    reason = str(result.get("reason") or "")
+                    hint = {
+                        "market open": "盘中快照不落库（15:05 收盘后才会写入当日 0AMV）",
+                        "already synced": "当日 0AMV 已同步过，无需重复写入",
+                    }.get(reason, reason or "未知原因")
+                    skipped.append(f"0AMV：{hint}")
+                    logger.info("0AMV 同步跳过：%s", hint)
                 else:
-                    errors.append("0AMV 同步没有返回收盘值")
+                    close = result.get("close")
+                    if close is not None:
+                        source = result.get("source") or "eastmoney_sync"
+                        fetched["AMV"] = (source, [(result["date"], float(close))])
+                        logger.info(
+                            "0AMV 同步 %s：stocks=%s close=%s source=%s",
+                            result["date"],
+                            result.get("stocks"),
+                            close,
+                            source,
+                        )
+                    else:
+                        errors.append("0AMV 同步没有返回收盘值")
             except Exception as exc:
                 errors.append(f"0AMV 同步: {exc}")
                 logger.warning("0AMV 同步失败：%s", exc)
 
-        return fetched, errors
+        return fetched, errors, skipped
+
+    def _start_right_side_screener(self) -> None:
+        """每日同步后自动跑一次右侧选股（后台线程，不阻塞同步流程）。
+
+        规则固定在 services.screener：短期趋势已上穿长期趋势或差距 ≤ 1%，
+        且要求市场整体走强。失败只记日志，不影响同步结果。
+        """
+
+        def _task() -> None:
+            try:
+                from ..services import screener
+
+                outcome = screener.run(self.db, ["right-side"])
+                hits = len((outcome.get("results") or {}).get("right-side") or [])
+                logger.info(
+                    "右侧选股完成：候选 %s 只，命中 %s 只，市场 %s%%",
+                    outcome.get("candidates"),
+                    hits,
+                    outcome.get("marketReturnPct"),
+                )
+            except Exception as exc:  # pragma: no cover - 后台任务容错
+                logger.warning("右侧选股失败：%s", exc)
+
+        threading.Thread(target=_task, name="vms-screener", daemon=True).start()
 
     # ------------------------------------------------------------------ #
     # 状态

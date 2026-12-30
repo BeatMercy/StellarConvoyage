@@ -1,0 +1,32 @@
+{DCBP 动量底部反转 · 副图（依据截图反推的重建版，非官方公式）}
+{配色取自星融通暗色主题：紫 CDB8FF / 珊瑚红 FF7A85 / 琥珀 FCB762 / 灰 8991A0}
+{直接粘贴即可用：默认参数写在下面五行里，改数字就行}
+{  N=5 动量窗口 / M=3 EMA平滑 / TH=0 拐头阈值 / LK=20 背离回溯}
+{  DIV=1 是否要求底背离：1=要求（默认），0=不要求}
+N:=5;
+M:=3;
+TH:=0;
+LK:=20;
+DIV:=1;
+
+DIFF:=C-REF(C,1);
+UP:=SUM(IF(DIFF>0,DIFF,0),N);
+DN:=SUM(IF(DIFF<0,-DIFF,0),N);
+RAW:=(UP-DN)/(UP+DN);
+DC:EMA(RAW,M),COLORFFB8CD,LINETHICK2;
+零轴:0,COLORA09189,DOTLINE;
+
+{昨日是 0 轴下方的动量局部低点，今日高于昨日}
+LOWCONF:=REF(DC,1)<=REF(DC,2) AND REF(DC,1)<DC AND REF(DC,1)<0;
+{上一个已确认动量低点距昨日的间隔}
+PL:=REF(BARSLAST(LOWCONF),1);
+{底背离：LK 根内存在前一个动量低点，动量低点抬高且股价低点走低}
+DIVOK:=COUNT(LOWCONF,LK+1)>=2 AND PL<=LK-1
+      AND REF(DC,PL+2)<REF(DC,1)
+      AND LLV(L,4)<REF(LLV(L,5),PL);
+{信号：0 轴下方拐头；DIV=1 时还要求底背离，DIV=0 时不要求}
+SIG0:=LOWCONF AND DC<0 AND DC>REF(DC,1)+TH;
+XG:=SIG0 AND (DIV=0 OR DIVOK);
+{红柱：信号日从 0 轴画到拐头前的动量深度}
+STICKLINE(XG,0,REF(DC,1),2,0),COLOR857AFF;
+DRAWTEXT(XG,REF(DC,1)-0.08,'★'),COLOR62B7FC;

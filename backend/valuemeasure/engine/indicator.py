@@ -31,6 +31,12 @@ class IndicatorSettings:
     s1_threshold: int = 7
     s2_max_gap: int = 25
     buy_window: int = 30
+    # DCBP 动量底部反转（重建版）：N 动量窗口 / M 平滑 / θ 拐头阈值 / L 背离回溯
+    dcbp_n: int = 5
+    dcbp_m: int = 3
+    dcbp_turn: float = 0.0
+    dcbp_look: int = 20
+    dcbp_div: bool = True
 
 
 SIGNAL_META: dict[str, dict] = {
@@ -155,6 +161,83 @@ def _r(value: float | None, digits: int = 3) -> float | None:
     return round(value, digits)
 
 
+def _dcbp(
+    closes: Sequence[float],
+    lows: Sequence[float],
+    conf: IndicatorSettings,
+) -> tuple[list[float], list[bool], list[bool]]:
+    """DCBP 动量底部反转（依据截图反推的重建版，定义见 docs/metric/dcbp-indicator）。
+
+    DC = EMA((U-D)/(U+D), M)，U/D 是最近 N 个交易日涨/跌额合计；
+    信号 = 0 轴下方拐头 + 底背离（动量低点抬高，且股价低点走低）。
+    与 scripts/dcbp.js 逐条一致：价格低点取该根前后各 2 根的最低价最小值。
+
+    返回 (DC 序列, 要求底背离的信号, 不要求底背离的信号)。后者只保留前三个条件
+    （0 轴下方 + 局部低点 + 拐头），供页面「要求底背离」开关与通达信 DIV 参数使用。
+    """
+    total = len(closes)
+    diffs = [0.0] * total
+    for index in range(1, total):
+        diffs[index] = closes[index] - closes[index - 1]
+
+    raw = [0.0] * total
+    for index in range(total):
+        up = 0.0
+        down = 0.0
+        for back in range(conf.dcbp_n):
+            cursor = index - back
+            if cursor < 1:
+                break
+            delta = diffs[cursor]
+            if delta > 0:
+                up += delta
+            elif delta < 0:
+                down -= delta
+        span = up + down
+        raw[index] = 0.0 if span == 0 else (up - down) / span
+
+    alpha = 2.0 / (conf.dcbp_m + 1.0)
+    dc = [0.0] * total
+    dc[0] = raw[0]
+    for index in range(1, total):
+        dc[index] = alpha * raw[index] + (1.0 - alpha) * dc[index - 1]
+
+    is_low = [False] * total
+    for index in range(1, total - 1):
+        if dc[index] <= dc[index - 1] and dc[index] < dc[index + 1]:
+            is_low[index] = True
+
+    def price_low(center: int) -> float:
+        start = max(0, center - 2)
+        end = min(total - 1, center + 2)
+        return min(lows[start : end + 1])
+
+    flags_div = [False] * total
+    flags_all = [False] * total
+    for index in range(2, total):
+        prev = index - 1
+        if not is_low[prev]:
+            continue
+        if not dc[index] < 0:
+            continue
+        if not dc[index] > dc[prev] + conf.dcbp_turn:
+            continue
+        flags_all[index] = True
+        previous = None
+        for cursor in range(prev - 1, max(1, prev - conf.dcbp_look) - 1, -1):
+            if is_low[cursor] and dc[cursor] < 0:
+                previous = cursor
+                break
+        divergence = (
+            previous is not None
+            and dc[prev] > dc[previous]
+            and price_low(prev) < price_low(previous)
+        )
+        if divergence:
+            flags_div[index] = True
+    return dc, flags_div, flags_all
+
+
 # --------------------------------------------------------------------------- #
 # 主计算
 # --------------------------------------------------------------------------- #
@@ -219,6 +302,10 @@ def analyze(
         else None
         for index in range(total)
     ]
+
+    # DCBP 动量曲线与底部反转红柱（副图用，不影响原有主图信号）
+    dc_line, dcbp_div_flags, dcbp_all_flags = _dcbp(closes, lows, conf)
+    dcbp_flags = dcbp_div_flags if conf.dcbp_div else dcbp_all_flags
 
     # 第一遍：J 相关的基础信号
     trigger = [False] * total
@@ -433,6 +520,13 @@ def analyze(
                 "k": _r(k_line[index], 2),
                 "d": _r(d_line[index], 2),
                 "j": _r(j_line[index], 2),
+                "dc": _r(dc_line[index], 3),
+                "dcbp": dcbp_flags[index],
+                # 页面「要求底背离」开关：True 用 dcbpDiv，False 用 dcbpAll
+                "dcbpDiv": dcbp_div_flags[index],
+                "dcbpAll": dcbp_all_flags[index],
+                # 红柱高度用拐头前的动量深度：信号日画 0 → DC[昨日]
+                "dcbar": _r(dc_line[index - 1], 3) if dcbp_flags[index] and index > 0 else None,
                 "scores": {
                     "position": position_score[index],
                     "volume": volume_score[index],

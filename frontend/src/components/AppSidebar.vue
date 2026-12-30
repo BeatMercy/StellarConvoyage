@@ -77,6 +77,10 @@ const modeLabel = computed(() => state.data?.dataModeLabel || '连接中')
               <circle cx="12" cy="12" r="2.6" />
               <path d="M12 2.2v3.1M12 18.7v3.1M2.2 12h3.1M18.7 12h3.1" />
             </svg>
+            <svg v-else-if="item.key === 'tasks'" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="8" />
+              <path d="M12 7.6v4.7l3.2 1.9" />
+            </svg>
             <svg v-else-if="item.key === 'lessons'" class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 3.2 4.6 6v5.4c0 4.3 3 8.1 7.4 9.4 4.4-1.3 7.4-5.1 7.4-9.4V6L12 3.2Z" />
               <path d="M9 12.2l2.1 2.1L15.2 10" />
