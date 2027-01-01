@@ -643,8 +643,12 @@ async function syncPrices(silent = false) {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    const result = await api.post('/api/track/refresh', {}, null, 120000)
-    applyList(result.list)
+    const result = await api.post('/api/track/refresh', {}, null, 60000)
+    if (result.list) applyList(result.list)
+    if (result.busy) {
+      if (!silent) push(result.message || '已有刷新任务在执行，请稍候', 'info')
+      return
+    }
     const failed = (result.results || []).filter((entry) => !entry.ok)
     if (!silent) {
       if (failed.length) push(`${failed.length} 只标的同步失败，已保留原数据`, 'error')
@@ -769,6 +773,17 @@ async function removeEvent(id) {
 
 let autoRefreshed = false
 
+// 自动同步冷却：10 分钟内不重复触发全量刷新，避免每次打开页面都打一轮
+const AUTO_SYNC_COOLDOWN = 10 * 60 * 1000
+
+function shouldAutoSync() {
+  const state = summary.value || {}
+  if (!state.pending && !state.stale) return false
+  const at = state.lastRefreshAt ? Date.parse(state.lastRefreshAt) : NaN
+  if (!Number.isNaN(at) && Date.now() - at < AUTO_SYNC_COOLDOWN) return false
+  return true
+}
+
 onMounted(async () => {
   ensureTips()
   try {
@@ -777,10 +792,6 @@ onMounted(async () => {
     if (codeFromQuery && items.value.some((item) => item.code === codeFromQuery)) {
       selected.value = codeFromQuery
     }
-    if (!autoRefreshed && (summary.value.pending > 0 || summary.value.stale)) {
-      autoRefreshed = true
-      await syncPrices(true)
-    }
     if (selected.value && !detail.value) {
       await loadDetail(selected.value)
     }
@@ -788,6 +799,11 @@ onMounted(async () => {
     push(error.message, 'error')
   } finally {
     loading.value = false
+  }
+  // 自动同步放到首屏之后后台跑：不再阻塞首屏渲染，也不阻塞明细加载
+  if (!autoRefreshed && shouldAutoSync()) {
+    autoRefreshed = true
+    void syncPrices(true)
   }
 })
 </script>

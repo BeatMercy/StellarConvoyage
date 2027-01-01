@@ -193,7 +193,7 @@ def normalize(raw: str) -> dict:
     }
 
 
-def _fetch_eastmoney(info: dict, limit: int = 520) -> dict:
+def _fetch_eastmoney(info: dict, limit: int = 520, timeout: float | None = None) -> dict:
     """东方财富前复权日线；返回 {name, bars, source}。
 
     美股只输入代码时交易所未知，按 secids 依次尝试（105 纳斯达克 / 106 纽交所 / 107 美交所）。
@@ -203,7 +203,7 @@ def _fetch_eastmoney(info: dict, limit: int = 520) -> dict:
     for secid in info.get("secids") or [info["secid"]]:
         url = EASTMONEY_KLINE_URL.format(secid=secid, limit=max(60, min(limit, 1200)))
         try:
-            text = fetch_text(url, timeout=HTTP_TIMEOUT, headers=EASTMONEY_HEADERS)
+            text = fetch_text(url, timeout=timeout or HTTP_TIMEOUT, headers=EASTMONEY_HEADERS)
         except HttpFetchError as exc:
             raise DataSourceError(f"行情源不可达：{exc.reason}") from exc
         try:
@@ -260,7 +260,7 @@ def _tencent_symbols(info: dict) -> list[str]:
     return [f"{info['market'].lower()}{info['code']}"]
 
 
-def _fetch_tencent(info: dict, limit: int = 520) -> dict:
+def _fetch_tencent(info: dict, limit: int = 520, timeout: float | None = None) -> dict:
     """腾讯前复权日线（东财限流 / 不可达时的第二来源）。"""
     symbols = _tencent_symbols(info)
     symbol = symbols[0]
@@ -270,7 +270,7 @@ def _fetch_tencent(info: dict, limit: int = 520) -> dict:
         symbol = candidate
         url = TENCENT_KLINE_URL.format(symbol=symbol, limit=max(60, min(limit, 640)))
         try:
-            text = fetch_text(url, timeout=HTTP_TIMEOUT, headers=TENCENT_HEADERS)
+            text = fetch_text(url, timeout=timeout or HTTP_TIMEOUT, headers=TENCENT_HEADERS)
         except HttpFetchError as exc:
             raise DataSourceError(f"腾讯行情源不可达：{exc.reason}") from exc
         try:
@@ -313,12 +313,16 @@ def _fetch_tencent(info: dict, limit: int = 520) -> dict:
     return {"name": name, "bars": bars, "source": "tencent"}
 
 
-def fetch_daily(info: dict, limit: int = 520) -> dict:
-    """按「东财 → 腾讯」顺序取日线，全部失败才抛错。"""
+def fetch_daily(info: dict, limit: int = 520, timeout: float | None = None) -> dict:
+    """按「东财 → 腾讯」顺序取日线，全部失败才抛错。
+
+    timeout 是单个行情源的超时上限（秒），不传时用全局 HTTP_TIMEOUT；
+    跟踪清单刷新会传更短的超时，避免一只标的把整批拖死。
+    """
     errors: list[str] = []
     for fetcher in (_fetch_eastmoney, _fetch_tencent):
         try:
-            return fetcher(info, limit)
+            return fetcher(info, limit, timeout=timeout)
         except DataSourceError as exc:
             errors.append(str(exc))
     raise DataSourceError("；".join(errors) or "行情源不可达")

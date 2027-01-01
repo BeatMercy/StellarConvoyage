@@ -8,14 +8,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 from .. import config
 from ..data import darkpool, klines, perp
 from ..db import Database
 from ..engine import indicator
-from ..utils.common import today_iso
+from ..utils.common import now_iso, today_iso
 from ..utils.errors import NotFoundError, ValidationError
 
 SERIES_PREFIX = config.TRACK_SERIES_PREFIX
@@ -55,6 +59,16 @@ LEGACY_GROUP_MAP = {"688126": "半导体", "600977": "影视传媒", "01164": "�
 
 _REFRESH_LOCK = threading.Lock()
 
+# 最近一次刷新的状态（写进 app_meta，前端据此判断是否还需要自动刷新）
+_REFRESH_META = "track:refresh"
+
+# 指标分析缓存：清单页每只标的都要跑一遍指标引擎（MA + KDJ + DCBP），
+# 单只约 16ms、29 只接近 800ms，而同一批 K 线在两次刷新之间不会变化。
+# 以 K 线内容摘要做 key：内容一变 key 就变，缓存自动失效。
+_ANALYSIS_CACHE: dict[str, dict] = {}
+_ANALYSIS_CACHE_MAX = 512
+_ANALYSIS_LOCK = threading.Lock()
+
 
 # --------------------------------------------------------------------------- #
 # 基础设施
@@ -78,6 +92,35 @@ def settings() -> indicator.IndicatorSettings:
         s2_max_gap=config.TRACK_S2_MAX_GAP,
         buy_window=config.TRACK_BUY_WINDOW,
     )
+
+
+def _rows_digest(rows: list[dict]) -> str:
+    """K 线内容摘要：指标缓存的 key（内容变了摘要就变）。"""
+    hasher = hashlib.blake2b(digest_size=16)
+    for row in rows:
+        hasher.update(
+            f"{row.get('date')}|{row.get('open')}|{row.get('high')}|{row.get('low')}"
+            f"|{row.get('close')}|{row.get('volume')}".encode("utf-8")
+        )
+    return hasher.hexdigest()
+
+
+def _analyze(rows: list[dict], wide: bool) -> dict:
+    """跑指标引擎；同一批 K 线只算一次。
+
+    缓存只在进程内有效，且以 K 线内容摘要为 key，不存在脏数据风险。
+    """
+    key = f"{_rows_digest(rows)}:{'w' if wide else 'n'}"
+    with _ANALYSIS_LOCK:
+        cached = _ANALYSIS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    analysis = indicator.analyze(rows, settings(), wide=wide)
+    with _ANALYSIS_LOCK:
+        if len(_ANALYSIS_CACHE) >= _ANALYSIS_CACHE_MAX:
+            _ANALYSIS_CACHE.clear()
+        _ANALYSIS_CACHE[key] = analysis
+    return analysis
 
 
 def _wide(item: dict) -> bool:
@@ -274,7 +317,7 @@ def _perp_signal_snapshot(db: Database, code: str) -> dict | None:
         }
         for row in rows
     ]
-    analysis = indicator.analyze(bars, settings(), wide=True)
+    analysis = _analyze(bars, True)
     latest = analysis["latest"]
     return {
         "signals": analysis["signals"][-2:],
@@ -321,7 +364,7 @@ def _snapshot(db: Database, item: dict, groups_by_id: dict | None = None) -> dic
     if not rows:
         return payload
 
-    analysis = indicator.analyze(rows, settings(), wide=_wide(item))
+    analysis = _analyze(rows, _wide(item))
     latest = analysis["latest"]
     payload.update(
         {
@@ -348,12 +391,13 @@ def _snapshot(db: Database, item: dict, groups_by_id: dict | None = None) -> dic
 def _expected_last_day(now: datetime | None = None) -> str:
     """按 A 股交易时段推算“此刻应该已经有的最后一根日线”。
 
-    盘中（09:35 之后）当天就应有一根；开盘前与周末则以上一个工作日为准。
+    日线要等收盘（15:05 之后）才落库成一根 bar，所以盘中不能把当天算作期望日：
+    否则整个交易日 summary.stale 恒为 true，每次打开页面都会触发一轮全量刷新。
     """
     moment = now or datetime.now()
     day = moment.date()
     minutes = moment.hour * 60 + moment.minute
-    if day.weekday() >= 5 or minutes < 9 * 60 + 35:
+    if day.weekday() >= 5 or minutes < 15 * 60 + 5:
         day -= timedelta(days=1)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
@@ -389,6 +433,38 @@ def _summary(items: list[dict]) -> dict:
         "nearest": nearest,
     }
 
+
+
+def _refresh_state(db: Database) -> dict:
+    """最近一次刷新的状态（写在 app_meta 里，前端据此决定要不要自动刷新）。"""
+    empty = {
+        "lastRefreshAt": None,
+        "lastRefreshOk": None,
+        "lastRefreshDurationMs": None,
+        "lastRefreshError": None,
+    }
+    raw = db.get_meta(_REFRESH_META)
+    if not raw:
+        return empty
+    try:
+        state = json.loads(raw)
+    except (TypeError, ValueError):
+        return empty
+    if not isinstance(state, dict):
+        return empty
+    return {
+        "lastRefreshAt": state.get("at"),
+        "lastRefreshOk": state.get("ok"),
+        "lastRefreshDurationMs": state.get("durationMs"),
+        "lastRefreshError": state.get("error"),
+    }
+
+
+def _note_refresh_state(db: Database, state: dict) -> None:
+    try:
+        db.set_meta(_REFRESH_META, json.dumps(state, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 - 元信息写失败不影响刷新本身
+        pass
 
 
 def watchlist(db: Database) -> dict:
@@ -482,12 +558,22 @@ def list_payload(db: Database) -> dict:
     counts: dict = {}
     for item in raw_items:
         counts[item.get("group_id")] = counts.get(item.get("group_id"), 0) + 1
+    summary = _summary(items)
+    state = _refresh_state(db)
+    # 已经成功刷新过、但期望日仍然没有数据 —— 多半是节假日停牌，不再算「过期」，
+    # 否则每个节假日都会反复触发全量刷新。
+    if summary.get("stale") and state.get("lastRefreshOk"):
+        refreshed_day = str(state.get("lastRefreshAt") or "")[:10]
+        expected = str(summary.get("expectedAsOf") or "")
+        if refreshed_day and expected and refreshed_day >= expected:
+            summary["stale"] = False
+    summary.update(state)
     return {
         "items": items,
         "groups": [{**group, "count": counts.get(group["id"], 0)} for group in groups],
         "dynamicGroups": _dynamic_groups(db),
         "ungrouped": counts.get(None, 0),
-        "summary": _summary(items),
+        "summary": summary,
         "settings": {
             "maPeriods": list(config.TRACK_MA_PERIODS),
             "s1Threshold": config.TRACK_S1_THRESHOLD,
@@ -555,7 +641,7 @@ def detail_with_source(
         result["meta"]["series"] = "perp" if use_perp else "stock"
         return result
 
-    analysis = indicator.analyze(rows, settings(), wide=_wide(item))
+    analysis = _analyze(rows, _wide(item))
     bars = analysis["bars"][-max(60, min(limit, 520)) :]
     start_date = bars[0]["date"]
     latest = analysis["latest"]
@@ -998,7 +1084,7 @@ def draft_plan(db: Database, raw_code: str) -> dict:
     if not rows:
         raise ValidationError("该标的还没有日线数据，请先同步行情")
 
-    analysis = indicator.analyze(rows, settings(), wide=_wide(item))
+    analysis = _analyze(rows, _wide(item))
     latest = analysis["latest"]
     bars = analysis["bars"]
     price = latest["close"]
@@ -1094,123 +1180,178 @@ def _rows(bars: list[dict]) -> list[tuple]:
     ]
 
 
+def _refresh_one(db: Database, item: dict) -> dict:
+    """刷新单只标的：抓日线 → 落库 → 顺带同步美股暗盘。
+
+    由 refresh() 在线程池里调用。数据库封装是「每次操作独立连接 + 写操作加锁」，
+    所以多只标的并发刷新互不干扰。
+    """
+    info = klines.normalize(item["code"])
+    sid = series_id(item["code"])
+    existing = db.candles(sid)
+    # 失败冷却：上一轮抓取被拒后短时间内不再撞墙，避免被持续限流
+    # （一次读取 series_state 即可判断，避免多开一次连接）
+    state = db.series_state(sid) or {}
+    retry_at = state.get("next_retry_at")
+    in_backoff = bool(retry_at) and str(retry_at) > now_iso()
+    if in_backoff and existing:
+        return {
+            "code": item["code"],
+            "ok": False,
+            "kept": True,
+            "skipped": True,
+            "source": existing[-1].get("source"),
+            "bars": len(existing),
+            "last": existing[-1]["date"],
+            "error": state.get("last_error") or "上一轮抓取失败，冷却中",
+            "retryAt": state.get("next_retry_at"),
+        }
+    try:
+        data = klines.fetch_daily(
+            info, config.TRACK_KLINE_LIMIT, timeout=config.TRACK_FETCH_TIMEOUT
+        )
+        source = data.get("source") or "eastmoney"
+        error = None
+    except Exception as exc:  # noqa: BLE001
+        db.note_series_failure(sid, str(exc))
+        if existing:
+            return {
+                "code": item["code"],
+                "ok": False,
+                "kept": True,
+                "source": existing[-1].get("source"),
+                "bars": len(existing),
+                "last": existing[-1]["date"],
+                "error": str(exc),
+            }
+        if not klines.demo_available(item["code"]):
+            return {
+                "code": item["code"],
+                "ok": False,
+                "kept": False,
+                "source": None,
+                "bars": 0,
+                "last": None,
+                "error": str(exc),
+            }
+        data = klines.demo_daily(info)
+        source = "demo"
+        error = str(exc)
+
+    # 增量合并而不是整体替换：抓取残缺不会抹掉已落库的历史
+    merge = db.merge_candles(sid, _rows(data["bars"]), source)
+    if error is None:
+        db.note_series_success(
+            sid,
+            source,
+            note=(
+                f"新增 {merge['inserted']} / 刷新 {merge['updated']} / "
+                f"保留 {merge['kept']} / 隔离 {merge['quarantined']}"
+            ),
+        )
+    resolved_name = (data.get("name") or "").strip()
+    if resolved_name and resolved_name != item["name"]:
+        db.upsert_track_item({**item, "name": resolved_name})
+    darkpool_info = None
+    darkpool_error = None
+    perp_info = None
+    perp_error = None
+    if info["market"] == "US":
+        try:
+            fetched_darkpool = darkpool.fetch_daily(item["code"])
+            if fetched_darkpool:
+                db.replace_darkpool(item["code"], fetched_darkpool, darkpool.SOURCE)
+                darkpool_info = {
+                    "bars": len(fetched_darkpool),
+                    "last": fetched_darkpool[-1]["date"],
+                }
+        except Exception as exc:  # noqa: BLE001 - 暗盘失败不影响日 K 同步
+            darkpool_error = str(exc)
+        try:
+            coin = perp.resolve_coin(item["code"])
+            if coin:
+                fetched_perp = perp.fetch_daily(coin)
+                if fetched_perp:
+                    db.replace_perp_daily(item["code"], fetched_perp, perp.SOURCE)
+                    perp_info = {
+                        "coin": coin,
+                        "bars": len(fetched_perp),
+                        "last": fetched_perp[-1]["date"],
+                    }
+        except Exception as exc:  # noqa: BLE001 - 暗盘失败不影响日 K 同步
+            perp_error = str(exc)
+    return {
+        "code": item["code"],
+        "ok": error is None,
+        "source": source,
+        "bars": len(data["bars"]),
+        "last": data["bars"][-1]["date"] if data["bars"] else None,
+        "error": error,
+        "merge": merge,
+        "darkpool": darkpool_info,
+        "darkpoolError": darkpool_error,
+        "perp": perp_info,
+        "perpError": perp_error,
+    }
+
+
 def refresh(db: Database, raw_code: str | None = None) -> dict:
-    with _REFRESH_LOCK:
-        targets = [db.track_item(klines.normalize(raw_code)["code"])] if raw_code else db.track_items()
+    """刷新跟踪清单的日线。
+
+    * 并发调用不再排队：上一轮没跑完时直接返回 busy，避免请求在服务端堆成队列；
+    * 29 只标的并发抓取，单源超时单独收紧，一只标的慢不会拖垮整批；
+    * 刷新状态写进 app_meta，前端据此判断是否还需要自动刷新。
+    """
+    if not _REFRESH_LOCK.acquire(blocking=False):
+        return {
+            "results": [],
+            "busy": True,
+            "message": "已有刷新任务在执行，请稍候",
+            "list": list_payload(db),
+        }
+    started = time.monotonic()
+    try:
+        targets = (
+            [db.track_item(klines.normalize(raw_code)["code"])] if raw_code else db.track_items()
+        )
         targets = [item for item in targets if item]
         results: list[dict] = []
-        for item in targets:
-            info = klines.normalize(item["code"])
-            sid = series_id(item["code"])
-            existing = db.candles(sid)
-            # 失败冷却：上一轮抓取被拒后短时间内不再撞墙，避免被持续限流
-            if db.series_in_backoff(sid) and existing:
-                state = db.series_state(sid) or {}
-                results.append(
-                    {
-                        "code": item["code"],
-                        "ok": False,
-                        "kept": True,
-                        "skipped": True,
-                        "source": existing[-1].get("source"),
-                        "bars": len(existing),
-                        "last": existing[-1]["date"],
-                        "error": state.get("last_error") or "上一轮抓取失败，冷却中",
-                        "retryAt": state.get("next_retry_at"),
-                    }
-                )
-                continue
-            try:
-                data = klines.fetch_daily(info, config.TRACK_KLINE_LIMIT)
-                source = data.get("source") or "eastmoney"
-                error = None
-            except Exception as exc:  # noqa: BLE001
-                db.note_series_failure(sid, str(exc))
-                if existing:
-                    results.append(
-                        {
-                            "code": item["code"],
-                            "ok": False,
-                            "kept": True,
-                            "source": existing[-1].get("source"),
-                            "bars": len(existing),
-                            "last": existing[-1]["date"],
-                            "error": str(exc),
-                        }
-                    )
-                    continue
-                if not klines.demo_available(item["code"]):
-                    results.append(
-                        {
-                            "code": item["code"],
-                            "ok": False,
-                            "kept": False,
-                            "source": None,
-                            "bars": 0,
-                            "last": None,
-                            "error": str(exc),
-                        }
-                    )
-                    continue
-                data = klines.demo_daily(info)
-                source = "demo"
-                error = str(exc)
-
-            # 增量合并而不是整体替换：抓取残缺不会抹掉已落库的历史
-            merge = db.merge_candles(sid, _rows(data["bars"]), source)
-            if error is None:
-                db.note_series_success(
-                    sid,
-                    source,
-                    note=(
-                        f"新增 {merge['inserted']} / 刷新 {merge['updated']} / "
-                        f"保留 {merge['kept']} / 隔离 {merge['quarantined']}"
-                    ),
-                )
-            resolved_name = (data.get("name") or "").strip()
-            if resolved_name and resolved_name != item["name"]:
-                db.upsert_track_item({**item, "name": resolved_name})
-            darkpool_info = None
-            darkpool_error = None
-            perp_info = None
-            perp_error = None
-            if info["market"] == "US":
-                try:
-                    fetched_darkpool = darkpool.fetch_daily(item["code"])
-                    if fetched_darkpool:
-                        db.replace_darkpool(item["code"], fetched_darkpool, darkpool.SOURCE)
-                        darkpool_info = {
-                            "bars": len(fetched_darkpool),
-                            "last": fetched_darkpool[-1]["date"],
-                        }
-                except Exception as exc:  # noqa: BLE001 - 暗盘失败不影响日 K 同步
-                    darkpool_error = str(exc)
-                try:
-                    coin = perp.resolve_coin(item["code"])
-                    if coin:
-                        fetched_perp = perp.fetch_daily(coin)
-                        if fetched_perp:
-                            db.replace_perp_daily(item["code"], fetched_perp, perp.SOURCE)
-                            perp_info = {
-                                "coin": coin,
-                                "bars": len(fetched_perp),
-                                "last": fetched_perp[-1]["date"],
+        if targets:
+            workers = max(1, min(config.TRACK_REFRESH_WORKERS, len(targets)))
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="track-refresh"
+            ) as pool:
+                futures = [pool.submit(_refresh_one, db, item) for item in targets]
+                for target, future in zip(targets, futures):
+                    try:
+                        results.append(future.result())
+                    except Exception as exc:  # noqa: BLE001 - 单只失败不影响整批
+                        results.append(
+                            {
+                                "code": target.get("code"),
+                                "ok": False,
+                                "kept": False,
+                                "error": str(exc),
                             }
-                except Exception as exc:  # noqa: BLE001 - 暗盘失败不影响日 K 同步
-                    perp_error = str(exc)
-            results.append(
-                {
-                    "code": item["code"],
-                    "ok": error is None,
-                    "source": source,
-                    "bars": len(data["bars"]),
-                    "last": data["bars"][-1]["date"] if data["bars"] else None,
-                    "error": error,
-                    "merge": merge,
-                    "darkpool": darkpool_info,
-                    "darkpoolError": darkpool_error,
-                    "perp": perp_info,
-                    "perpError": perp_error,
-                }
-            )
-        return {"results": results, "list": list_payload(db)}
+                        )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        failed = [entry for entry in results if not entry.get("ok")]
+        _note_refresh_state(
+            db,
+            {
+                "at": now_iso(),
+                "ok": not failed,
+                "durationMs": duration_ms,
+                "count": len(results),
+                "failed": len(failed),
+                "error": failed[0].get("error") if failed else None,
+            },
+        )
+        return {
+            "results": results,
+            "busy": False,
+            "durationMs": duration_ms,
+            "list": list_payload(db),
+        }
+    finally:
+        _REFRESH_LOCK.release()

@@ -374,6 +374,9 @@ TRACK_S1_THRESHOLD = 7               # S1 打分门槛（8 严格 / 7 标准 / 6
 TRACK_S2_MAX_GAP = 25                # 两次 S1 的最大间隔（交易日）
 TRACK_BUY_WINDOW = 30                # 买点后多少日内允许触发减仓
 TRACK_KLINE_LIMIT = 520              # 每只标的保留的日线根数
+# 跟踪清单刷新：并发抓取线程数 + 单源超时（一只标的慢不拖垮整批）
+TRACK_REFRESH_WORKERS = max(1, _env_int("VMS_TRACK_REFRESH_WORKERS", 8))
+TRACK_FETCH_TIMEOUT = _env_float("VMS_TRACK_FETCH_TIMEOUT", 5.0)
 
 
 # --------------------------------------------------------------------------- #
